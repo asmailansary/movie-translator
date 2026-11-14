@@ -681,6 +681,7 @@ body.watching .tabbar{display:none}
             <div><label class="q">توقيت الترجمة</label><div class="stepper"><button type="button" data-off="-0.25">−</button><span id="offV">0 ث</span><button type="button" data-off="0.25">+</button></div></div>
           </div>
           <div class="grp"><label class="toggle"><input type="checkbox" id="showOrig"> اعرض الكلام الأصلي تحت الترجمة</label></div>
+          <button class="btn2" type="button" id="copySrc" style="margin-top:12px;width:100%">انسخ الرابط الأصلي 🔗</button>
           <p class="q" style="margin:14px 0 0">🎞️ الجودة تتعدّل تلقائياً حسب سرعة النت عندك</p>
         </div>
       </div>
@@ -914,6 +915,20 @@ body.watching .tabbar{display:none}
     } catch (err) { showErr(err.message); window.scrollTo({ top: 0, behavior: "smooth" }); }
     finally { btn.disabled = Boolean(S.maintenance); btn.textContent = T("go_btn", "ترجم وشغّل 🎬"); }
   }
+  // ───── نسخ رابط المصدر (يوتيوب / تيك توك / انستا)
+  const srcLink = () => {
+    if (!job) return "";
+    const u = String(job.url || "");
+    if (/^https:\/\//.test(u)) return u;
+    return /^[A-Za-z0-9_-]{11}$/.test(job.vid || "") ? `https://youtu.be/${job.vid}` : "";
+  };
+  $("#copySrc").onclick = async () => {
+    const u = srcLink();
+    if (!u) return toast("هذا ملف من جوالك، ما له رابط 📂");
+    try { await navigator.clipboard.writeText(u); toast("انسخ الرابط ✓"); }
+    catch { if (navigator.share) { try { await navigator.share({ url: u }); } catch {} } else toast(u); }
+  };
+
   // ───── مشاركة الترجمة برمز
   let shareCode = "", shareTitle = "";
   $("#shareBtn").onclick = async () => {
