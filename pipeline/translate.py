@@ -153,7 +153,7 @@ def post(url, headers, body: bytes, timeout=300, service=""):
             if e.code in (500, 502, 503, 504, 529):
                 time.sleep(4 * (attempt + 1))
                 continue
-            if e.code in (400, 404) and re.search(r"model.{0,80}(not found|decommission|does not exist|not supported)", text, re.I):
+            if e.code in (400, 404) and re.search(r"model.{0,80}(not found|decommission|does not exist|not supported|no longer available)", text, re.I):
                 raise RateLimited(99999, True, f"{service} model gone: {text}")
             raise RuntimeError(last)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
@@ -700,6 +700,33 @@ def build_system_prompt(title):
 _gemini = {"models": None, "dead": set()}
 _gemini_lock = threading.Lock()
 _groq_dead = set()
+_groq = {"models": None}
+_groq_lock = threading.Lock()
+
+
+def groq_models():
+    """موديلات Groq المتاحة الحين (القائمة تتغير)، المفضّلة أول."""
+    with _groq_lock:
+        if _groq["models"] is not None:
+            return _groq["models"]
+        found = []
+        try:
+            req = urllib.request.Request("https://api.groq.com/openai/v1/models",
+                                         headers={"Authorization": f"Bearer {GROQ_API_KEY}", "User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                found = [m["id"] for m in json.loads(r.read().decode("utf-8")).get("data", []) if m.get("active", True)]
+        except Exception as e:  # noqa: BLE001
+            print(f"::warning::Groq models: {str(e)[:150]}")
+        bad = ("whisper", "guard", "tts", "playai", "orpheus", "distil", "compound", "prompt", "safeguard", "8b", "allam")
+        chat = [m for m in found if not any(b in m.lower() for b in bad)]
+        pref = ["gpt-oss-120b", "kimi-k2", "llama-3.3-70b", "qwen3", "llama-4-maverick", "deepseek", "gpt-oss-20b", "llama-4-scout"]
+
+        def score(m):
+            return next((i for i, p in enumerate(pref) if p in m), len(pref))
+        ordered = sorted(chat, key=score)
+        _groq["models"] = (ordered[:6] if ordered else GROQ_LLMS)
+        print("✓ موديلات Groq:", _groq["models"])
+        return _groq["models"]
 _gate = {"gemini": 0.0, "groq": 0.0}   # أقرب وقت نقدر نرسل فيه لكل خدمة
 _gate_lock = threading.Lock()
 GAP = {"gemini": 4.0, "groq": 2.0}     # تهدئة بين الطلبات عشان ما نوصل حد الدقيقة
@@ -731,7 +758,7 @@ def gemini_models():
         def rank(n):
             v = [int(x) for x in re.findall(r"\d+", n.split("flash")[0])] or [0]
             return (0 if "lite" in n else 1, v)
-        _gemini["models"] = sorted(set(names), key=rank, reverse=True)[:5]
+        _gemini["models"] = sorted(set(names), key=rank, reverse=True)[:8]   # الكاملة أول وبعدها الخفيفة (كل واحد له حد مستقل)
         print("✓ موديلات Gemini:", _gemini["models"])
         return _gemini["models"]
 
@@ -792,7 +819,7 @@ def call_llm(system, user_text):
     waited, last = 0.0, None
     while True:
         options = [("gemini", m) for m in (gemini_models() if GEMINI_API_KEY else []) if m not in _gemini["dead"]]
-        options += [("groq", m) for m in (GROQ_LLMS if GROQ_API_KEY else []) if m not in _groq_dead]
+        options += [("groq", m) for m in (groq_models() if GROQ_API_KEY else []) if m not in _groq_dead]
         if not options:
             _quota_note["hit"] = True
             raise UserError("خلص حد الترجمة المجاني لليوم 😅")
@@ -803,7 +830,8 @@ def call_llm(system, user_text):
                 return call_gemini(model, system, user_text) if svc == "gemini" else call_groq(model, system, user_text)
             except RateLimited as e:
                 if e.daily:
-                    print(f"::warning::{svc}/{model} خلص حده اليومي")
+                    m = re.search(r'"(quotaId|quota_id)"\s*:\s*"([^"]+)"|(Limit \d+|limit: \d+)', str(e))
+                    print(f"::warning::{svc}/{model} خلص حده اليومي {m.group(0) if m else str(e)[:120]}")
                     (_gemini["dead"] if svc == "gemini" else _groq_dead).add(model)
                 else:
                     waits.append(e.wait)
@@ -812,7 +840,7 @@ def call_llm(system, user_text):
                 last = e
             except UserError as e:   # مفتاح غلط: نوقف الخدمة كلها
                 print(f"::warning::[{svc}] {e}")
-                (_gemini["dead"] if svc == "gemini" else _groq_dead).update(gemini_models() if svc == "gemini" else GROQ_LLMS)
+                (_gemini["dead"] if svc == "gemini" else _groq_dead).update(gemini_models() if svc == "gemini" else groq_models())
                 last = e
             except Exception as e:  # noqa: BLE001
                 print(f"[{svc}/{model}] فشل:", str(e)[:200])
