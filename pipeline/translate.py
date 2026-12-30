@@ -9,6 +9,7 @@
 الطويل: لو وصلنا حد الخدمة المجانية بالدقيقة ننتظر ونكمل بدل ما نوقف،
 ولو خلص حد موديل باليوم ننتقل لموديل مجاني ثاني.
 """
+import difflib
 import json
 import os
 import queue
@@ -553,29 +554,72 @@ PAUSE_BREAK = 0.9
 MIN_SHOW = 0.8
 
 
+def _norm(t):
+    return re.sub(r"[^\w]+", "", t.lower())
+
+
+def _split_text(text, s0, s1):
+    """نص المقطع صح بس ما معنا توقيت كلماته: نقسمه عند علامات الوقف والوقت على قد طول كل جزء."""
+    parts = [p.strip() for p in re.split(r"(?<=[.?!…;:,])\s+", text) if p.strip()]
+    merged = []
+    for p in parts:   # نجمع القطع الصغيرة لين يصير السطر معقول
+        if merged and len(merged[-1]) + len(p) + 1 <= MAX_LINE_CHARS and not merged[-1][-1:] in ".?!…":
+            merged[-1] += " " + p
+        else:
+            merged.append(p)
+    final = []
+    for p in merged:   # جزء طويل بدون علامات: نقسمه عند أقرب مسافة للنص
+        while len(p) > MAX_LINE_CHARS:
+            cut = p.rfind(" ", 0, len(p) // 2 + 15)
+            if cut < 10:
+                break
+            final.append(p[:cut])
+            p = p[cut + 1:]
+        final.append(p)
+    merged = final
+    total = sum(len(p) for p in merged) or 1
+    out, t = [], s0
+    for p in merged:
+        d = (s1 - s0) * len(p) / total
+        out.append({"start": round(t, 2), "end": round(t + d, 2), "src": p})
+        t += d
+    return out
+
+
 def build_lines(segments, words):
-    """سطور الترجمة من توقيت الكلمات: يبدأ السطر مع أول كلمة وينتهي مع آخر كلمة."""
-    words = sorted(({"w": str(w.get("word", "")).strip(), "s": float(w["start"]), "e": float(w["end"])}
-                    for w in words if str(w.get("word", "")).strip() and "start" in w and "end" in w), key=lambda x: x["s"])
+    """سطور الترجمة: النص من Whisper نفسه (ترتيبه مضمون)، وتوقيت الكلمات بس لتقطيع السطور الطويلة."""
+    ws = []
+    for w in words:   # بالترتيب اللي جا فيه، بدون فرز (الفرز يلخبط الكلام لو تداخلت الأوقات)
+        t = str(w.get("word", "")).strip()
+        if not t or "start" not in w or "end" not in w:
+            continue
+        x = {"w": t, "s": float(w["start"]), "e": float(w["end"])}
+        if ws and ws[-1]["w"] == t and abs(ws[-1]["s"] - x["s"]) < 0.06:
+            continue   # كلمة مكررة
+        ws.append(x)
     lines, wi = [], 0
     for seg in segments:
         text = (seg.get("text") or "").strip()
         nsp, alp, cr = float(seg.get("no_speech_prob") or 0), float(seg.get("avg_logprob") or 0), float(seg.get("compression_ratio") or 0)
         junk = (nsp > 0.85 or (nsp > 0.5 and alp < -0.7) or alp < -1.25 or cr > 2.6
                 or HALLUCINATIONS.match(re.sub(r"[\s!.,…]+$", "", text).strip())
-                or re.search(r"©|www\.|\.com\b|subtitle|caption", text, re.I))
-        if not text or junk:   # صمت أو موسيقى أو كلام مخترع: ما نعرضه
-            while wi < len(words) and (words[wi]["s"] + words[wi]["e"]) / 2 <= float(seg["end"]):
-                wi += 1
-            continue
+                or re.search(r"©|www\.|\.com\b|subtitle|caption|^[♪¶\s]+$", text, re.I))
         s0, s1 = float(seg["start"]), float(seg["end"])
         sw = []
-        while wi < len(words) and (words[wi]["s"] + words[wi]["e"]) / 2 <= s1 + 0.05:
-            if (words[wi]["s"] + words[wi]["e"]) / 2 >= s0 - 0.3:
-                sw.append(words[wi])
+        while wi < len(ws) and (ws[wi]["s"] + ws[wi]["e"]) / 2 <= s1 + 0.05:
+            if (ws[wi]["s"] + ws[wi]["e"]) / 2 >= s0 - 0.3:
+                sw.append(ws[wi])
             wi += 1
+        if not text or junk:   # صمت أو موسيقى أو كلام مخترع: ما نعرضه
+            continue
+        # نستخدم الكلمات بس لو هي نفس نص المقطع بالضبط تقريباً
+        if sw and difflib.SequenceMatcher(None, _norm(" ".join(x["w"] for x in sw)), _norm(text)).ratio() < 0.92:
+            sw = []
         if not sw:
-            lines.append({"start": s0, "end": s1, "src": text})
+            if len(text) <= MAX_LINE_CHARS and s1 - s0 <= MAX_LINE_SECONDS * 1.5:
+                lines.append({"start": s0, "end": s1, "src": text})
+            else:
+                lines.extend(_split_text(text, s0, s1))
             continue
         cur = []
         for w in sw:
@@ -599,6 +643,7 @@ def build_lines(segments, words):
             cur.append(w)
         if cur:
             lines.append(_line(cur))
+    lines.sort(key=lambda l: l["start"])
     for i, l in enumerate(lines):
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else l["end"] + 5
         if l["end"] - l["start"] < MIN_SHOW:
