@@ -67,9 +67,10 @@ T0 = time.time()
 UA = "fahhimni/2.0 (+https://github.com/asmailansary/movie-translator)"
 
 FIRST_CHUNK = 120            # أول قطعة دقيقتين بس: الترجمة تبدأ بسرعة
+SECOND_CHUNK = 300           # الثانية ٥ دقايق
 CHUNK_SECONDS = 600          # الباقي كل قطعة ١٠ دقايق
-TRANSLATE_BATCH = 60         # عدد الجمل في كل طلب ترجمة
-TRANSLATE_WORKERS = 2
+TRANSLATE_BATCH = 40         # عدد الجمل في كل طلب ترجمة (أصغر = أسرع وصول)
+TRANSLATE_WORKERS = 4
 HLS_SECONDS = 10             # طول كل قطعة فيديو
 
 WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]   # كل واحد له حد مجاني مستقل
@@ -225,7 +226,7 @@ def ydl_download(url, workdir: Path, stem, fmt, download=True):
 
     opts = {
         "format": fmt, "merge_output_format": "mp4", "outtmpl": str(workdir / f"{stem}.%(ext)s"),
-        "quiet": True, "no_warnings": True, "noplaylist": True, "retries": 3, "fragment_retries": 5,
+        "quiet": True, "noprogress": True, "no_warnings": True, "noplaylist": True, "retries": 3, "fragment_retries": 5,
         "extractor_retries": 1, "socket_timeout": 25, "concurrent_fragment_downloads": 8,
     }
     if YT_COOKIES.strip():
@@ -403,7 +404,8 @@ def make_chunks(audio: Path, workdir: Path, out_q: queue.Queue, start=0.0):
     n = 1
     while total == 0 or start < total - 0.5:
         p = workdir / f"c{n:03d}.mp3"
-        if not to_audio(audio, p, start=start, length=CHUNK_SECONDS):
+        size = SECOND_CHUNK if n == 1 else CHUNK_SECONDS   # الثانية أقصر عشان ما يوقف المشاهد
+        if not to_audio(audio, p, start=start, length=size):
             break
         d = duration_of(p)
         if d < 0.5:
@@ -411,7 +413,7 @@ def make_chunks(audio: Path, workdir: Path, out_q: queue.Queue, start=0.0):
         out_q.put((p, start, start + d))
         start += d
         n += 1
-        if d < CHUNK_SECONDS - 1:
+        if d < size - 1:
             break
 
 
@@ -689,15 +691,27 @@ SAFETY_OFF = [{"category": c, "threshold": "BLOCK_NONE"} for c in (
     "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")]
 
 
+_no_think = set()
+
+
 def call_gemini(model, system, user_text):
+    cfg = {"temperature": 0.3, "responseMimeType": "application/json", "maxOutputTokens": 12000}
+    if model not in _no_think and "2.0" not in model:
+        cfg["thinkingConfig"] = {"thinkingBudget": 512}   # تفكير قصير: نفس الدقة تقريباً وأسرع بكثير
     body = json.dumps({
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
         "safetySettings": SAFETY_OFF,
-        "generationConfig": {"temperature": 0.3, "responseMimeType": "application/json", "maxOutputTokens": 12000},
+        "generationConfig": cfg,
     }).encode("utf-8")
-    data = post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, body, service="Gemini")
+    try:
+        data = post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, body, service="Gemini")
+    except RuntimeError as e:
+        if "thinking" in str(e).lower() and model not in _no_think:
+            _no_think.add(model)
+            return call_gemini(model, system, user_text)
+        raise
     cand = (data.get("candidates") or [{}])[0]
     if (data.get("promptFeedback") or {}).get("blockReason") or cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST"):
         raise RuntimeError("Gemini رفض المحتوى")
@@ -967,13 +981,17 @@ def run():
             ctx = context if bi == 0 else [s["src"] for s in batches[bi - 1][-4:]]
             after = [s["src"] for s in batches[bi + 1][:2]] if bi + 1 < len(batches) else []
             futures.append(pool.submit(translate_batch, batch, system, ctx, after))
-        for batch, fut in zip(batches, futures):
+        # كل دفعة تخلص تنرسل على طول (بالترتيب) عشان المشاهد ما ينتظر القطعة كاملة
+        for bi, (batch, fut) in enumerate(zip(batches, futures)):
             for s, ar in zip(batch, fut.result()):
                 s["ar"] = ar
+            if bi < len(batches) - 1:
+                report(append=batch, ready_until=batch[-1]["end"])
         if segs:
             context = [s["src"] for s in segs[-4:]]
         done += 1
-        report(append=segs,
+        last = batches[-1] if batches else []
+        report(append=last,
                stage=("أول جزء جاهز! تقدر تبدأ 🍿 والباقي يكمل وانت تتفرج" if done == 1 and total > 1 else f"نترجم الباقي ☕ ({done} من {total})"),
                progress=round(0.06 + 0.92 * min(done, total) / total, 3), ready_until=chunk_end)
     pool.shutdown()

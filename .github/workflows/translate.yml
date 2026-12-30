@@ -111,6 +111,7 @@ jobs:
         id: main
         # المدخلات تمر كمتغيرات بيئة (مو داخل السكربت) عشان الأمان
         env:
+          PYTHONUNBUFFERED: "1"
           JOB_ID: ${{ inputs.job_id }}
           VIDEO_ID: ${{ inputs.video_id }}
           CALLBACK: ${{ inputs.callback }}
