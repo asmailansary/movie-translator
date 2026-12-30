@@ -14,6 +14,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -958,9 +959,9 @@ def validate_inputs():
         sys.exit("JOB_ID غير صالح")
     if SOURCE not in LANGS:
         sys.exit("SOURCE غير صالح")
-    if not re.fullmatch(r"(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20}|up_[A-Za-z0-9]{20})", VIDEO_ID):
+    if not re.fullmatch(r"(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20}|up_[A-Za-z0-9]{20}|lc_[A-Za-z0-9]{20})", VIDEO_ID):
         sys.exit("VIDEO_ID غير صالح")
-    if MEDIA_URL and not re.match(r"^https?://", MEDIA_URL):
+    if MEDIA_URL and not re.match(r"^https?://", MEDIA_URL) and not UPLOAD:
         sys.exit("MEDIA_URL غير صالح")
     u = urlparse(CALLBACK)
     if u.scheme != "https" or not u.hostname or u.path not in ("", "/"):
@@ -971,7 +972,67 @@ def validate_inputs():
         raise UserError("فيه مشكلة في إعدادات الأداة 🛠️ (مفتاح الصوت)")
 
 
+UPLOAD = re.fullmatch(r"upload:(aac|mp3|m4a|wav|bin):([0-9.]+(?:,[0-9.]+){0,200}):([0-9.]+)", MEDIA_URL)
+
+
+def fetch_part(k, dest: Path, limit=1500):
+    """قطعة صوت رفعها الجوال. لو ما وصلت للحين ننتظرها (الرفع شغال من الجوال بنفس الوقت)."""
+    url = f"{CALLBACK}/api/upl/{JOB_ID}/{k}"
+    t = time.time()
+    while time.time() - t < limit:
+        req = urllib.request.Request(url, headers={"X-Ingest-Secret": INGEST_SECRET, "User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            if dest.stat().st_size > 0:
+                return dest
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise RuntimeError(f"part {k}: HTTP {e.code}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            pass
+        time.sleep(2)
+    raise UserError("الرفع من جوالك وقف قبل ما يكمل 📶 افتح المقطع من جديد وخل الصفحة مفتوحة")
+
+
+def run_upload():
+    """مقطع من الجوال: الجوال يطلّع الصوت بس ويرفعه قطع (أول دقيقتين أول)، وحنا نترجم كل قطعة أول ما توصل."""
+    ext, starts, dur = UPLOAD.group(1), [float(x) for x in UPLOAD.group(2).split(",")], float(UPLOAD.group(3))
+    workdir = Path(tempfile.mkdtemp(prefix="mt_"))
+    stop = threading.Event()
+    threading.Thread(target=heartbeat, args=(stop,), daemon=True).start()
+    report(status="running", stage="نستقبل الصوت من جوالك 🎧", progress=0.03)
+    single = len(starts) == 1
+    total = (1 + max(0, -(-int(max(0, dur - FIRST_CHUNK)) // CHUNK_SECONDS))) if single else len(starts)
+    chunk_q: queue.Queue = queue.Queue()
+
+    def chunker():
+        try:
+            for k, s0 in enumerate(starts):
+                raw = fetch_part(k, workdir / f"p{k:03d}.{ext}")
+                print(f"✓ قطعة {k} وصلت ({raw.stat().st_size // 1024}KB) بعد {time.time() - T0:.0f}s")
+                if single:   # ملف واحد كامل: نقطعه هنا
+                    make_chunks(raw, workdir, chunk_q, start=0.0)
+                    return
+                out = workdir / f"c{k:03d}.mp3"
+                if not to_audio(raw, out):
+                    raise UserError("ما قدرنا نقرا صوت المقطع 😕 جرّب مقطع ثاني")
+                end = starts[k + 1] if k + 1 < len(starts) else (dur or s0 + duration_of(out))
+                chunk_q.put((out, s0, end))
+                raw.unlink(missing_ok=True)
+        except Exception as e:  # noqa: BLE001
+            chunk_q.put(e)
+        finally:
+            chunk_q.put(None)
+
+    threading.Thread(target=chunker, daemon=True).start()
+    report(stage="نسمع أول دقيقتين ونترجمها ✍️", progress=0.06)
+    translate_all("", chunk_q, total, None, None, stop)
+
+
 def run():
+    if UPLOAD:
+        return run_upload()
     workdir = Path(tempfile.mkdtemp(prefix="mt_"))
     stop = threading.Event()
     threading.Thread(target=heartbeat, args=(stop,), daemon=True).start()
@@ -1042,9 +1103,7 @@ def run():
     report(title=title, duration=duration, aspect=round(w / h, 4) if w and h else 0,
            stage="نسمع أول دقيقتين ونترجمها ✍️", progress=0.06)
 
-    system = build_system_prompt(title)
     chunk_q: queue.Queue = queue.Queue()
-    seg_q: queue.Queue = queue.Queue()
 
     def chunker():
         try:
@@ -1070,6 +1129,17 @@ def run():
         finally:
             chunk_q.put(None)
 
+    threading.Thread(target=chunker, daemon=True).start()
+    translate_all(title, chunk_q, total, media_thread, media_state, stop)
+
+
+def translate_all(title, chunk_q, total, media_thread=None, media_state=None, stop=None):
+    """الجزء المشترك: تفريغ القطع وترجمتها وإرسالها أول بأول."""
+    if media_state is None:
+        media_state = {}
+    system = build_system_prompt(title)
+    seg_q: queue.Queue = queue.Queue()
+
     def transcriber():
         try:
             while True:
@@ -1084,7 +1154,6 @@ def run():
             seg_q.put(("err", e))
         seg_q.put(("done", None))
 
-    threading.Thread(target=chunker, daemon=True).start()
     threading.Thread(target=transcriber, daemon=True).start()
 
     done, context, pool = 0, [], ThreadPoolExecutor(TRANSLATE_WORKERS)
@@ -1124,7 +1193,8 @@ def run():
             raise UserError("ترجمنا الكلام بس ما قدرنا نجهّز الفيديو للتشغيل 😕 جرّب مرة ثانية")
     note = " (بعض الأجزاء بدون ترجمة: خلص الحد المجاني اليوم)" if _quota_note["hit"] else ""
     report(status="done", stage="كله جاهز ✓ استمتع 🎬" + note, progress=1.0, ready_until=10**9)
-    stop.set()
+    if stop:
+        stop.set()
 
 
 def friendly_error(e):

@@ -47,6 +47,9 @@ h2{font-size:17px;margin:26px 2px 12px;display:flex;align-items:center;gap:6px}
 .fav .bar i{display:block;height:100%;background:var(--accent)}
 .fav .x{position:absolute;top:6px;left:6px;width:28px;height:28px;border-radius:50%;border:0;background:#000a;color:#fff;font-size:16px;line-height:28px;padding:0}
 .empty{color:var(--muted);font-size:14px;line-height:1.8;text-align:center;padding:18px 8px}
+.phone{display:flex;flex-direction:column;align-items:center;gap:2px;width:100%;margin-top:10px;border:1px solid var(--line);background:var(--surface2);border-radius:14px;padding:12px;font-weight:600;font-size:16px;color:var(--text)}
+.phone small{font-weight:400;font-size:12px;color:var(--muted)}
+.phone:disabled{opacity:.6}
 .last{display:flex;align-items:center;gap:10px;margin-top:12px;width:100%;border:1px dashed var(--line);background:none;border-radius:14px;padding:12px;text-align:right;color:var(--muted);font-size:14px}
 .last b{color:var(--text);font-weight:500;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .foot{margin-top:30px;text-align:center}
@@ -124,6 +127,8 @@ body.cinema .top,body.cinema .status{display:none}
       <button class="paste" type="button" id="pasteBtn">لصق</button>
       <button class="go" type="submit" id="goBtn">ترجم وشغّل 🎬</button>
     </div>
+    <button type="button" class="phone" id="phoneBtn">📱 مقطع من جوالي <small>نترجم صوته بس، والفيديو يبقى عندك</small></button>
+    <input type="file" id="fileIn" accept="video/*,audio/*" hidden>
     <p class="err hidden" id="formErr"></p>
     <button type="button" class="last hidden" id="lastBtn">⏯️ <b id="lastTitle"></b> كمّل</button>
   </form>
@@ -170,6 +175,148 @@ body.cinema .top,body.cinema .status{display:none}
   <div class="status" id="status"><span id="stage-text">نجهّز…</span><div class="pbar"><i id="pfill"></i></div></div>
 </section>
 
+<script>
+// ───── مقطع من الجوال: نطلّع الصوت داخل الجهاز (بدون ما نرفع الفيديو)
+// نقرا فهرس ملف MP4/MOV، ونسحب إطارات الصوت AAC زي ما هي ونلفها ADTS (بدون إعادة ترميز = سريع وخفيف)
+window.LocalAudio = (() => {
+  const rd = async (file, off, len) => new Uint8Array(await file.slice(off, off + len).arrayBuffer());
+  const u32 = (b, i) => b[i] * 16777216 + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
+  const typ = (b, i) => String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+  function boxes(b, start, end) {
+    const out = []; let i = start;
+    while (i + 8 <= end) {
+      let size = u32(b, i), hdr = 8; const t = typ(b, i + 4);
+      if (size === 1) { size = u32(b, i + 8) * 4294967296 + u32(b, i + 12); hdr = 16; } else if (size === 0) size = end - i;
+      if (size < hdr || i + size > end) break;
+      out.push({ t, s: i + hdr, e: i + size }); i += size;
+    }
+    return out;
+  }
+  const find = (b, s, e, t) => boxes(b, s, e).find((x) => x.t === t);
+  async function readMoov(file) {
+    let off = 0; const N = file.size;
+    for (let n = 0; n < 10000 && off + 8 <= N; n++) {
+      const h = await rd(file, off, 16);
+      let size = u32(h, 0); const t = typ(h, 4);
+      if (size === 1) size = u32(h, 8) * 4294967296 + u32(h, 12); else if (size === 0) size = N - off;
+      if (size < 8) return null;
+      if (t === "moov") return size > 200e6 ? null : rd(file, off, size);
+      off += size;
+    }
+    return null;
+  }
+  function findAsc(b, s, e) {
+    for (let i = s + 4; i < e - 4; i++) {
+      if (b[i] !== 0x65 || b[i + 1] !== 0x73 || b[i + 2] !== 0x64 || b[i + 3] !== 0x73) continue;   // "esds"
+      let p = i + 8;
+      const desc = () => { const tag = b[p++]; let len = 0, c, k = 0; do { c = b[p++]; len = (len << 7) | (c & 0x7f); } while (c & 0x80 && ++k < 4); return [tag, len]; };
+      let [tag, len] = desc(); if (tag !== 3) return null;
+      p += 2; const fl = b[p++]; if (fl & 0x80) p += 2; if (fl & 0x40) p += 1 + b[p]; if (fl & 0x20) p += 2;
+      [tag, len] = desc(); if (tag !== 4) return null;
+      const oti = b[p]; p += 13;
+      if (![0x40, 0x66, 0x67, 0x68].includes(oti)) return null;
+      [tag, len] = desc(); if (tag !== 5 || len < 2) return null;
+      return b.slice(p, p + len);
+    }
+    return null;
+  }
+  function adtsCfg(asc) {
+    let pos = 0;
+    const rb = (n) => { let v = 0; for (let i = 0; i < n; i++) { v = (v << 1) | ((asc[pos >> 3] >> (7 - (pos & 7))) & 1); pos++; } return v; };
+    let aot = rb(5); if (aot === 31) aot = 32 + rb(6);
+    let fi = rb(4); if (fi === 15) { rb(24); fi = 4; }
+    const ch = rb(4);
+    if (aot < 1 || aot > 4) aot = 2;   // HE-AAC وغيره: نكتبه LC والجهاز يفهمه
+    return { prof: aot - 1, fi, ch: ch || 2 };
+  }
+  function parse(b) {
+    const moov = boxes(b, 0, b.length)[0]; if (!moov) return { err: "moov" };
+    for (const tk of boxes(b, moov.s, moov.e).filter((x) => x.t === "trak")) {
+      const mdia = find(b, tk.s, tk.e, "mdia"); if (!mdia) continue;
+      const hdlr = find(b, mdia.s, mdia.e, "hdlr"); if (!hdlr || typ(b, hdlr.s + 8) !== "soun") continue;
+      const mdhd = find(b, mdia.s, mdia.e, "mdhd");
+      const ts = b[mdhd.s] === 1 ? u32(b, mdhd.s + 20) : u32(b, mdhd.s + 12);
+      const minf = find(b, mdia.s, mdia.e, "minf"); const stbl = minf && find(b, minf.s, minf.e, "stbl"); if (!stbl || !ts) continue;
+      const get = (t) => find(b, stbl.s, stbl.e, t);
+      const stsd = get("stsd"); const ent = stsd && boxes(b, stsd.s + 8, stsd.e)[0];
+      if (!ent || ent.t !== "mp4a") return { err: "codec" };
+      const asc = findAsc(b, ent.s, ent.e); if (!asc) return { err: "asc" };
+      const z = get("stsz"); if (!z) return { err: "stsz" };
+      const fixed = u32(b, z.s + 4), cnt = u32(b, z.s + 8);
+      if (!cnt) return { err: "frag" };
+      const sizes = new Uint32Array(cnt); for (let i = 0; i < cnt; i++) sizes[i] = fixed || u32(b, z.s + 12 + i * 4);
+      let co = get("stco"), big = false; if (!co) { co = get("co64"); big = true; } if (!co) return { err: "stco" };
+      const nc = u32(b, co.s + 4); const offs = new Float64Array(nc);
+      for (let i = 0; i < nc; i++) offs[i] = big ? u32(b, co.s + 8 + i * 8) * 4294967296 + u32(b, co.s + 12 + i * 8) : u32(b, co.s + 8 + i * 4);
+      const sc = get("stsc"); const ne = u32(b, sc.s + 4); const stsc = [];
+      for (let i = 0; i < ne; i++) stsc.push([u32(b, sc.s + 8 + i * 12), u32(b, sc.s + 12 + i * 12)]);
+      const tt = get("stts"); const nt = u32(b, tt.s + 4); const times = new Float64Array(cnt + 1);
+      let k = 0, acc = 0;
+      for (let i = 0; i < nt && k < cnt; i++) { const c = u32(b, tt.s + 8 + i * 8), d = u32(b, tt.s + 12 + i * 8); for (let j = 0; j < c && k < cnt; j++) { times[k++] = acc; acc += d; } }
+      while (k < cnt) { times[k++] = acc; acc += 1024; }
+      times[cnt] = acc;
+      const chunks = []; let si = 0;
+      for (let e = 0; e < stsc.length && si < cnt; e++) {
+        const first = stsc[e][0] - 1, last = e + 1 < stsc.length ? stsc[e + 1][0] - 1 : nc, per = stsc[e][1];
+        for (let c = first; c < last && si < cnt; c++) { const n = Math.min(per, cnt - si); chunks.push({ off: offs[c], first: si, n }); si += n; }
+      }
+      if (si < cnt) return { err: "stsc" };
+      return { ts, asc, sizes, times, chunks, cnt };
+    }
+    return { err: "noaudio" };
+  }
+  const lowerBound = (arr, n, x) => { let lo = 0, hi = n; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] < x) lo = m + 1; else hi = m; } return lo; };
+
+  async function build(file, t, cfg, from, to) {
+    let total = 0; for (let i = from; i < to; i++) total += t.sizes[i] + 7;
+    const out = new Uint8Array(total);
+    // القطع اللي فيها عيّنات هالجزء
+    let ci = 0, lo = 0, hi = t.chunks.length - 1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (t.chunks[m].first <= from) { ci = m; lo = m + 1; } else hi = m - 1; }
+    const jobs = []; let wpos = 0;
+    for (; ci < t.chunks.length && t.chunks[ci].first < to; ci++) {
+      const c = t.chunks[ci]; const a = Math.max(from, c.first), z = Math.min(to, c.first + c.n);
+      if (z <= a) continue;
+      let off = c.off; for (let i = c.first; i < a; i++) off += t.sizes[i];
+      let len = 0; for (let i = a; i < z; i++) len += t.sizes[i];
+      jobs.push({ off, len, a, z, w: wpos }); for (let i = a; i < z; i++) wpos += t.sizes[i] + 7;
+    }
+    let next = 0;
+    const worker = async () => {
+      while (next < jobs.length) {
+        const j = jobs[next++]; const data = await rd(file, j.off, j.len);
+        let r = 0, w = j.w;
+        for (let i = j.a; i < j.z; i++) {
+          const n = t.sizes[i], L = n + 7;
+          out[w] = 0xff; out[w + 1] = 0xf1; out[w + 2] = (cfg.prof << 6) | (cfg.fi << 2) | ((cfg.ch >> 2) & 1);
+          out[w + 3] = ((cfg.ch & 3) << 6) | ((L >> 11) & 3); out[w + 4] = (L >> 3) & 0xff; out[w + 5] = ((L & 7) << 5) | 0x1f; out[w + 6] = 0xfc;
+          out.set(data.subarray(r, r + n), w + 7); r += n; w += L;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    return new Blob([out], { type: "audio/aac" });
+  }
+
+  async function extract(file) {
+    const moov = await readMoov(file); if (!moov) return null;
+    const t = parse(moov); if (t.err) { console.log("local audio:", t.err); return null; }
+    const cfg = adtsCfg(t.asc), dur = t.times[t.cnt] / t.ts;
+    const bounds = [0]; let b = 120, step = 300;   // أول دقيقتين، بعدها ٥ دقايق، وبعدها ١٠ (نفس تقطيع الترجمة)
+    while (b < dur - 5) { bounds.push(b); b += step; step = 600; }
+    const idx = bounds.map((x) => lowerBound(t.times, t.cnt, x * t.ts));
+    const starts = idx.map((i, k) => (k ? +(t.times[i] / t.ts).toFixed(3) : 0));
+    const fp = `aac|${Math.round(dur)}|${t.cnt}|` + Array.from(t.sizes.subarray(0, 300)).join(",");
+    return { ext: "aac", duration: dur, starts, fp, parts: idx.length,
+      part: (k) => build(file, t, cfg, idx[k], k + 1 < idx.length ? idx[k + 1] : t.cnt) };
+  }
+  function raw(file, dur) {
+    const m = (file.name || "").toLowerCase().match(/\.(mp3|m4a|wav)$/);
+    return { ext: m ? m[1] : "bin", duration: dur || 0, starts: [0], parts: 1, fp: `raw|${file.name}|${file.size}|${Math.round(dur || 0)}`, part: async () => file };
+  }
+  return { extract, raw };
+})();
+</script>
 <script>
 (() => {
   const $ = (s) => document.querySelector(s);
@@ -231,12 +378,16 @@ body.cinema .top,body.cinema .status{display:none}
     $("#favEmpty").classList.toggle("hidden", favs.length > 0);
     for (const f of favs) {
       const el = document.createElement("div"); el.className = "fav";
-      const pic = f.platform === "web" ? `/media/${f.video_id}/thumb.jpg` : `/thumb/${f.video_id}.jpg`;
+      const pic = f.platform === "local" ? "" : f.platform === "web" ? `/media/${f.video_id}/thumb.jpg` : `/thumb/${f.video_id}.jpg`;
       el.innerHTML = `<button class="open"><div class="pic"><span class="em">🎬</span><div class="bar"><i></i></div></div><div class="t"></div></button><button class="x" aria-label="شيل">×</button>`;
-      const p = el.querySelector(".pic"); const im = new Image(); im.onload = () => { p.style.backgroundImage = `url("${pic}")`; p.querySelector(".em").remove(); }; im.src = pic;
+      const p = el.querySelector(".pic");
+      if (pic) { const im = new Image(); im.onload = () => { p.style.backgroundImage = `url("${pic}")`; p.querySelector(".em").remove(); }; im.src = pic; }
+      else p.querySelector(".em").textContent = "📱";
       el.querySelector(".t").textContent = f.title || f.url;
       el.querySelector(".bar i").style.width = (f.duration ? Math.min(100, (f.position / f.duration) * 100) : 0) + "%";
-      el.querySelector(".open").onclick = () => start(f.url, f.position || 0, f.source || "auto");
+      el.querySelector(".open").onclick = () => f.platform === "local"
+        ? pickLocal({ at: f.position || 0, expect: f.duration || 0, source: f.source || "auto" })
+        : start(f.url, f.position || 0, f.source || "auto");
       el.querySelector(".x").onclick = async () => {
         if (!confirm("تشيله من المحفوظة؟")) return;
         await api("/api/favorites/" + f.video_id, { method: "DELETE" }); loadFavs();
@@ -246,7 +397,68 @@ body.cinema .top,body.cinema .status{display:none}
   }
   $("#pasteBtn").onclick = async () => { try { $("#url").value = (await navigator.clipboard.readText()).trim(); } catch { $("#url").focus(); } };
   $("#form").onsubmit = (e) => { e.preventDefault(); const u = $("#url").value.trim(); if (u) start(u, 0); };
-  $("#lastBtn").onclick = () => { const l = store.get("last", null); if (l) start(l.url, l.position || 0, l.source || "auto"); };
+  $("#lastBtn").onclick = () => {
+    const l = store.get("last", null); if (!l) return;
+    if (l.platform === "local") pickLocal({ at: l.position || 0, expect: l.duration || 0, source: l.source || "auto" });
+    else start(l.url, l.position || 0, l.source || "auto");
+  };
+
+  // ───── مقطع من الجوال
+  let pickOpts = null;
+  function pickLocal(o) { pickOpts = o || {}; $("#fileIn").value = ""; $("#fileIn").click(); }
+  $("#phoneBtn").onclick = () => pickLocal({ at: 0, source: $("#lang").value });
+  $("#fileIn").onchange = () => { const f = $("#fileIn").files[0]; if (f) startLocal(f, pickOpts || {}); };
+  const metaDuration = (url) => new Promise((res) => {
+    const v = document.createElement("video"); v.preload = "metadata"; v.muted = true; v.playsInline = true;
+    const done = (d) => { clearTimeout(tm); v.removeAttribute("src"); v.load(); res(d); };
+    const tm = setTimeout(() => done(0), 8000);
+    v.onloadedmetadata = () => done(isFinite(v.duration) ? v.duration : 0); v.onerror = () => done(0); v.src = url;
+  });
+  async function startLocal(file, o) {
+    showErr("");
+    const btn = $("#phoneBtn"), label = btn.innerHTML; btn.disabled = true; btn.textContent = "نطلّع الصوت من المقطع… ⏳";
+    let url = "";
+    try {
+      url = URL.createObjectURL(file);
+      let ex = await LocalAudio.extract(file).catch((e) => { console.log(e); return null; });
+      if (!ex) {
+        if (file.size > 95 * 1024 * 1024) throw new Error("ما قدرنا نطلّع الصوت من هالمقطع 😕 جرّب مقطع MP4 أو MOV");
+        ex = LocalAudio.raw(file, await metaDuration(url));
+      }
+      if (o.expect && ex.duration && Math.abs(o.expect - ex.duration) > 3 &&
+          !confirm("هذا شكله مو نفس المقطع المحفوظ 🤔 نترجمه كمقطع جديد؟")) { URL.revokeObjectURL(url); return; }
+      const source = o.source || $("#lang").value;
+      const r = await api("/api/uploads", { method: "POST", body: JSON.stringify({ ext: ex.ext, starts: ex.starts, duration: ex.duration, fp: ex.fp, title: file.name, source }) });
+      if (needLogin(r)) return;
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || "صار شي غلط 😕");
+      openWatch({ id: d.job_id, vid: d.video_id, platform: "local", url: "", source, src: url, duration: ex.duration, name: file.name }, o.at || 0);
+      if (!d.cached) uploadParts(d.job_id, ex);
+    } catch (e) { if (url) URL.revokeObjectURL(url); showErr(e.message); }
+    finally { btn.disabled = false; btn.innerHTML = label; }
+  }
+  let upState = null;
+  async function uploadParts(id, ex) {
+    const st = upState = { id, done: 0, total: ex.parts, err: "" };
+    const send = async (k) => {
+      for (let a = 0; a < 4; a++) {
+        try {
+          const blob = await ex.part(k);
+          const r = await fetch(`/api/uploads/${id}/${k}`, { method: "PUT", body: blob, credentials: "same-origin", headers: { "content-type": "application/octet-stream" } });
+          if (r.ok) { st.done++; return; }
+          if (r.status === 409 || r.status === 404) throw new Error("stop");
+        } catch (e) { if (e.message === "stop") throw e; }
+        await new Promise((res) => setTimeout(res, 2000 * (a + 1)));
+      }
+      throw new Error("الرفع وقف 📶 تأكد من النت وافتح المقطع من جديد");
+    };
+    try {
+      await send(0);   // أول دقيقتين أول عشان الترجمة تبدأ على طول
+      let next = 1;
+      const w = async () => { while (next < ex.parts) await send(next++); };
+      await Promise.all([w(), w()]);
+    } catch (e) { st.err = e.message === "stop" ? "" : e.message; }
+  }
   function showErr(m) { $("#formErr").textContent = m || ""; $("#formErr").classList.toggle("hidden", !m); }
 
   async function start(url, at, source = $("#lang").value) {
@@ -277,11 +489,12 @@ body.cinema .top,body.cinema .status{display:none}
     job = j; segs = []; readyUntil = 0; status = ""; title = ""; duration = 0; mediaReady = false; lastIdx = -2;
     job.at = at || 0;
     $("#home").classList.add("hidden"); $("#watch").classList.remove("hidden");
-    $("#ttl").textContent = ""; $("#subs").innerHTML = ""; setHeart(); setStatus("نجهّز…", 0.01);
+    $("#ttl").textContent = job.name ? job.name.replace(/\.[A-Za-z0-9]{2,4}$/, "") : ""; $("#subs").innerHTML = ""; setHeart(); setStatus("نجهّز…", 0.01);
     setAspect(16 / 9);
     if (job.platform === "youtube") { vid.classList.add("hidden"); $("#yt").classList.remove("hidden"); loadYT(); }
     else { $("#yt").classList.add("hidden"); vid.classList.remove("hidden"); player = nativePlayer(); }
-    store.set("last", { url: job.url, title: "", position: job.at, vid: job.vid, source: job.source });
+    if (job.platform === "local") { mediaReady = true; duration = job.duration || 0; vid.src = job.src; vid.load(); }
+    store.set("last", { url: job.url, title: job.name || "", position: job.at, vid: job.vid, source: job.source, platform: job.platform, duration: job.duration || 0 });
     pollJob(); ticker = setInterval(tick, 200); showUI();
   }
   function closeWatch(silent) {
@@ -289,6 +502,7 @@ body.cinema .top,body.cinema .status{display:none}
     if (job && !silent) savePos();
     try { player?.destroy?.(); } catch {}
     player = null; vid.removeAttribute("src"); vid.load();
+    if (job?.src) URL.revokeObjectURL(job.src);
     if (window.__hls) { window.__hls.destroy(); window.__hls = null; }
     $("#yt").innerHTML = ""; document.body.classList.remove("cinema");
     job = null;
@@ -383,7 +597,12 @@ body.cinema .top,body.cinema .status{display:none}
     const h = $("#hold");
     if ((notReady && (held || !segs.length)) || (job.platform === "web" && !mediaReady)) {
       h.classList.remove("hidden");
-      h.textContent = !segs.length || (job.platform === "web" && !mediaReady) ? "نجهّز أول جزء… 🍿 ما ياخذ وقت" : "نترجم هالجزء الحين ☕ يكمل لحاله";
+      const up = job.platform === "local" && upState && upState.id === job.id ? upState : null;
+      h.textContent = up && up.err ? up.err
+        : up && up.done < up.total && !segs.length ? "نرفع الصوت ونترجم أول دقيقتين 📤 خل الصفحة مفتوحة"
+        : !segs.length || (job.platform === "web" && !mediaReady) ? "نجهّز أول جزء… 🍿 ما ياخذ وقت"
+        : up && up.done < up.total ? `نترجم هالجزء الحين ☕ (رفعنا ${Math.round((up.done / up.total) * 100)}٪، خل الصفحة مفتوحة)`
+        : "نترجم هالجزء الحين ☕ يكمل لحاله";
     } else h.classList.add("hidden");
   }
   function syncPlayBtn() { $("#playBtn").textContent = player?.playing() ? "❚❚" : "▶︎"; }
@@ -437,7 +656,7 @@ body.cinema .top,body.cinema .status{display:none}
   function savePos() {
     if (!job || !player) return;
     const position = player.time(), d = player.dur() || duration;
-    store.set("last", { url: job.url, title: title || job.url, position, vid: job.vid, source: job.source });
+    store.set("last", { url: job.url, title: title || job.name || job.url, position, vid: job.vid, source: job.source, platform: job.platform, duration: d });
     if (isFav()) api("/api/favorites", { method: "POST", body: JSON.stringify({ video_id: job.vid, position, duration: d, position_only: true }) }).catch(() => {});
   }
   setInterval(() => { if (player?.playing()) savePos(); }, 15000);

@@ -132,7 +132,7 @@ async function parseMedia(raw) {
   return { vid: "wb_" + [...h.slice(0, 20)].map((x) => B62[x % 62]).join(""), platform: "web", url: u.href };
 }
 
-const VID = "(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20})";
+const VID = "(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20}|lc_[A-Za-z0-9]{20})";
 const VID_RE = new RegExp(`^${VID}$`);
 const jobKey = (id) => `jobs/${id}.json`;
 const LANGS = ["auto", "en", "de", "fr", "es", "it", "tr", "ko", "ja", "hi"];
@@ -164,7 +164,7 @@ async function dispatch(env, job, origin) {
       "user-agent": "fahhimni-worker", "content-type": "application/json" },
     body: JSON.stringify({ ref: env.GH_BRANCH || "main", inputs: {
       job_id: job.id, video_id: job.video_id, callback: origin, source: job.source || "auto",
-      media_url: job.platform === "web" ? job.media_url : "" } }),
+      media_url: job.platform === "youtube" ? "" : job.media_url } }),
   });
   if (r.status !== 204) {
     console.log("dispatch failed", r.status, (await r.text()).slice(0, 200));
@@ -240,6 +240,77 @@ async function getJob(request, env, id, srt) {
     total: segs.length, since, segments: segs.slice(since) });
 }
 
+// ───────── مقطع من الجوال: الجوال يطلّع الصوت بس ويرفعه قطع ─────────
+const UP_EXT = ["aac", "mp3", "m4a", "wav", "bin"];
+const UP_PART_MAX = 95 * 1024 * 1024;
+async function createUpload(request, env) {
+  if (!env.GH_TOKEN || !env.INGEST_SECRET) return json({ error: "الأداة ناقصها إعدادات 🛠️" }, 503);
+  let b = {};
+  try { b = JSON.parse((await request.text()).slice(0, 20000) || "{}"); } catch { return json({ error: "طلب غير صالح" }, 400); }
+  const ext = UP_EXT.includes(b.ext) ? b.ext : null;
+  const starts = Array.isArray(b.starts) ? b.starts.map(Number) : [];
+  const dur = Number(b.duration) || 0;
+  const fp = String(b.fp || "").slice(0, 4000);
+  const okStarts = starts.length >= 1 && starts.length <= 200 && starts[0] === 0 &&
+    starts.every((x, i) => Number.isFinite(x) && x >= 0 && (i === 0 || x > starts[i - 1]));
+  if (!ext || !okStarts || !fp || dur < 0 || dur > 6 * 3600) return json({ error: "بيانات المقطع غير صحيحة" }, 400);
+  const src = LANGS.includes(b.source) ? b.source : "auto";
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("local|" + fp)));
+  const vid = "lc_" + [...h.slice(0, 20)].map((x) => B62[x % 62]).join("");
+  const title = String(b.title || "").replace(/\.[A-Za-z0-9]{2,4}$/, "").slice(0, 200);
+  const meta = { video_id: vid, source: src, platform: "local", title, duration: dur };
+  // نفس المقطع مترجم من قبل؟ ما يحتاج رفع
+  const have = await findSubs(env, vid, src);
+  if (have) {
+    const id = newId();
+    await putJSON(env, jobKey(id), { id, ...meta, media_url: "", status: "done", cached: have, stage: "جاهز ✓", progress: 1,
+      ready_until: 1e9, media_ready: true, created: Date.now(), updated: Date.now() });
+    return json({ job_id: id, video_id: vid, platform: "local", cached: true });
+  }
+  const day = `limits/${new Date().toISOString().slice(0, 10)}.json`;
+  const lim = (await getJSON(env, day)) || { total: 0 };
+  if (lim.total >= DAILY_MAX) return json({ error: `وصلت حد اليوم (${DAILY_MAX} فيديو) 😅 ارجع بكرة، والمحفوظ يفتح عادي` }, 429);
+  lim.total++;
+  await putJSON(env, day, lim);
+  const id = newId();
+  const media_url = `upload:${ext}:${starts.map((x) => +x.toFixed(3)).join(",")}:${dur.toFixed(3)}`;
+  await putJSON(env, jobKey(id), { id, ...meta, media_url, parts: starts.length, dispatched: false, status: "queued",
+    stage: "نرفع الصوت من جوالك 📤", progress: 0.01, aspect: 0, ready_until: 0, error: null, segments: [], media_ready: true,
+    created: Date.now(), updated: Date.now() });
+  return json({ job_id: id, video_id: vid, platform: "local", cached: false });
+}
+
+async function putUploadPart(request, env, id, n) {
+  const job = await getJSON(env, jobKey(id));
+  if (!job || job.platform !== "local" || !job.parts) return json({ error: "غير موجود" }, 404);
+  if (n >= job.parts) return json({ error: "قطعة غير صحيحة" }, 400);
+  if (["done", "error"].includes(job.status)) return json({ error: "المهمة خلصت" }, 409);
+  const len = +request.headers.get("content-length") || 0;
+  if (!len || len > UP_PART_MAX) return json({ error: "القطعة كبيرة مرة" }, 413);
+  await env.BUCKET.put(`upl/${id}/${n}`, request.body, { httpMetadata: { contentType: "application/octet-stream" } });
+  if (n === 0 && !job.dispatched) {
+    job.dispatched = true; job.created = Date.now(); job.updated = Date.now();
+    await putJSON(env, jobKey(id), job);
+    const err = await dispatch(env, job, new URL(request.url).origin);
+    if (err) { job.status = "error"; job.error = err; await putJSON(env, jobKey(id), job); return json({ error: err }, 502); }
+    await env.BUCKET.put(activeKey(job.video_id, job.source), id);
+  }
+  return json({ ok: true });
+}
+
+async function getUploadPart(request, env, id, n) {
+  if (!(await pipelineOk(request, env))) return json({ error: "unauthorized" }, 401);
+  const obj = await env.BUCKET.get(`upl/${id}/${n}`);
+  if (!obj) return new Response("", { status: 404 });
+  return new Response(obj.body, { headers: { "content-type": "application/octet-stream", "content-length": String(obj.size) } });
+}
+
+async function cleanupUpload(env, id) {
+  const list = await env.BUCKET.list({ prefix: `upl/${id}/`, limit: 500 });
+  const keys = (list.objects || []).map((o) => o.key);
+  if (keys.length) await env.BUCKET.delete(keys);
+}
+
 // ───────── من GitHub (بكلمة السر الخاصة) ─────────
 async function pipelineOk(request, env) { return safeEqual(request.headers.get("x-ingest-secret") || "", env.INGEST_SECRET); }
 
@@ -260,7 +331,10 @@ async function ingest(request, env, id, ctx) {
     await putJSON(env, `hlsmeta/${job.video_id}.json`, { bytes: +p.media_bytes || 0, created: Date.now() });
     ctx.waitUntil(cleanupMedia(env, job.video_id).catch((e) => console.log("cleanup", e)));
   }
-  if (job.status === "done" || job.status === "error") await env.BUCKET.delete(activeKey(job.video_id, job.source));
+  if (job.status === "done" || job.status === "error") {
+    await env.BUCKET.delete(activeKey(job.video_id, job.source));
+    if (job.platform === "local") ctx.waitUntil(cleanupUpload(env, id).catch((e) => console.log("upl cleanup", e)));
+  }
   if (job.status === "done")
     await env.BUCKET.put(subsKey(job.video_id, job.source), JSON.stringify({ video_id: job.video_id, title: job.title, duration: job.duration,
       aspect: job.aspect || 0, platform: job.platform, media_url: job.media_url, segments: job.segments }),
@@ -350,7 +424,7 @@ async function favorites(request, env, key) {
     if (b.position_only && !old) return json({ ok: true, saved: false });
     const num = (x, d) => (Number.isFinite(+x) && +x >= 0 ? Math.min(+x, 86400) : d);
     const url = /^https?:\/\//.test(String(b.url || "")) ? String(b.url).slice(0, 1000) : old?.url || "";
-    favs[vid] = { key: vid, video_id: vid, platform: vid.startsWith("wb_") ? "web" : "youtube", url,
+    favs[vid] = { key: vid, video_id: vid, platform: vid.startsWith("wb_") ? "web" : vid.startsWith("lc_") ? "local" : "youtube", url,
       source: LANGS.includes(b.source) ? b.source : old?.source || "auto",
       title: String(b.title ?? old?.title ?? "").slice(0, 200), position: num(b.position, old?.position || 0),
       duration: num(b.duration, old?.duration || 0), added: old?.added || Date.now(), updated: Date.now() };
@@ -419,6 +493,15 @@ export default {
         await env.BUCKET.put(`deploy/${m[1]}`, request.body);
         return json({ ok: true });
       }
+      m = path.match(/^\/api\/upl\/([a-f0-9]{12})\/(\d{1,3})$/);
+      if (m && method === "GET") return getUploadPart(request, env, m[1], +m[2]);
+      if (m && method === "PUT") {   // تجربة آلية من GitHub (بكلمة السر الخاصة)
+        if (!(await pipelineOk(request, env))) return json({ error: "unauthorized" }, 401);
+        const len = +request.headers.get("content-length") || 0;
+        if (!len || len > UP_PART_MAX) return json({ error: "too big" }, 413);
+        await env.BUCKET.put(`upl/${m[1]}/${+m[2]}`, request.body, { httpMetadata: { contentType: "application/octet-stream" } });
+        return json({ ok: true });
+      }
       m = path.match(/^\/api\/hls\/([a-f0-9]{12})\/([a-z0-9.]+)$/);
       if (m && method === "PUT") return ingestHls(request, env, m[1], m[2]);
 
@@ -433,6 +516,9 @@ export default {
       if (!(await authed(request, env))) return json({ error: "سجّل دخول 🔒", login: true }, 401);
       if (path === "/api/me") return json({ ok: true });
       if (path === "/api/jobs" && method === "POST") return createJob(request, env);
+      if (path === "/api/uploads" && method === "POST") return createUpload(request, env);
+      m = path.match(/^\/api\/uploads\/([a-f0-9]{12})\/(\d{1,3})$/);
+      if (m && method === "PUT") return putUploadPart(request, env, m[1], +m[2]);
       m = path.match(/^\/api\/jobs\/([a-f0-9]{12})(\/srt)?$/);
       if (m && method === "GET") return getJob(request, env, m[1], Boolean(m[2]));
       m = path.match(new RegExp(`^/api/favorites(?:/(${VID}))?$`));

@@ -1,0 +1,59 @@
+# تجربة آلية لميزة «مقطع من جوالي»: نطلّع الصوت بنفس كود الصفحة ونرفعه قطع ونشغّل الترجمة
+name: e2e-local
+on:
+  workflow_dispatch:
+    inputs:
+      job_id: { required: true }
+      video_id: { required: true }
+      url: { required: true }
+permissions:
+  contents: read
+  actions: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: تجهيز
+        run: |
+          pip install -q -U "yt-dlp[default]"
+          sudo apt-get -qq update >/dev/null && sudo apt-get -qq install -y ffmpeg >/dev/null
+      - name: تنزيل المقطع واستخراج الصوت ورفعه
+        env:
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          SITE: https://movie-translator.k7m2x99.workers.dev
+          JOB_ID: ${{ inputs.job_id }}
+          VIDEO_ID: ${{ inputs.video_id }}
+          URL: ${{ inputs.url }}
+        run: |
+          set -e
+          mkdir -p /tmp/w && cd /tmp/w
+          yt-dlp -q --force-generic-extractor -f "mp4/b" -o v.mp4 "$URL" || yt-dlp -q -f "mp4/b" -o v.mp4 "$URL"
+          ffmpeg -v error -y -i v.mp4 -t 1500 -c copy -movflags +faststart clip.mov
+          python3 - <<'PY'
+          import re
+          s = open("${{ github.workspace }}/worker/public/index.html").read()
+          js = re.findall(r"<script>(.*?)</script>", s, re.S)[0]
+          open("/tmp/w/la.js", "w").write("const window={};\n" + js + "\nmodule.exports=window.LocalAudio;\n")
+          PY
+          cat > run.cjs <<'JS'
+          const fs = require("fs"); const LA = require("./la.js");
+          (async () => {
+            const file = new File([fs.readFileSync("clip.mov")], "clip.mov");
+            const t0 = Date.now(); const ex = await LA.extract(file);
+            if (!ex) { console.log("extract failed"); process.exit(1); }
+            for (let k = 0; k < ex.parts; k++) fs.writeFileSync(`p${k}`, Buffer.from(await (await ex.part(k)).arrayBuffer()));
+            fs.writeFileSync("meta.txt", `upload:${ex.ext}:${ex.starts.join(",")}:${ex.duration.toFixed(3)}`);
+            console.log("extract ms", Date.now() - t0, ex.parts, ex.starts);
+          })();
+          JS
+          node run.cjs
+          MEDIA="$(cat meta.txt)"; echo "media=$MEDIA"; ls -la p*
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --data-binary @p0 -H "content-type: application/octet-stream" -H "X-Ingest-Secret: $INGEST_SECRET" "$SITE/api/upl/$JOB_ID/0"); echo "p0 $code"
+          gh api -X POST repos/${{ github.repository }}/actions/workflows/translate.yml/dispatches -f ref=main \
+            -f "inputs[job_id]=$JOB_ID" -f "inputs[video_id]=$VIDEO_ID" -f "inputs[callback]=$SITE" -f "inputs[source]=auto" -f "inputs[media_url]=$MEDIA"
+          sleep 20   # نحاكي رفع الجوال: الباقي يوصل والترجمة شغالة
+          for f in p*; do [ "$f" = p0 ] && continue; k=${f#p}
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT --data-binary @$f -H "content-type: application/octet-stream" -H "X-Ingest-Secret: $INGEST_SECRET" "$SITE/api/upl/$JOB_ID/$k"); echo "p$k $code"; done
