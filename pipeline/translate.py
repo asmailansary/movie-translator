@@ -667,6 +667,10 @@ def _tidy(lines):
             elif a and b and (a.startswith(b) or a.endswith(b)):
                 out[-1]["end"] = max(out[-1]["end"], l["end"])
                 continue
+        if out and l["start"] - out[-1]["end"] < 1.0:   # كلمة مكررة على الحد بين سطرين
+            pw, nw = out[-1]["src"].split(), l["src"].split()
+            if len(nw) > 1 and pw and _norm(pw[-1]) and _norm(pw[-1]) == _norm(nw[0]):
+                l = {**l, "src": " ".join(nw[1:])}
         out.append(l)
     res = []
     i = 0
