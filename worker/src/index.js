@@ -256,7 +256,10 @@ async function createUpload(request, env) {
   if (!ext || !okStarts || !fp || dur < 0 || dur > 6 * 3600) return json({ error: "بيانات المقطع غير صحيحة" }, 400);
   const src = LANGS.includes(b.source) ? b.source : "auto";
   const h = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("local|" + fp)));
-  const vid = "lc_" + [...h.slice(0, 20)].map((x) => B62[x % 62]).join("");
+  let vid = "lc_" + [...h.slice(0, 20)].map((x) => B62[x % 62]).join("");
+  // فتحه من المحفوظة: الجوال ممكن يعطي نفس المقطع بشكل مختلف كل مرة، فنستخدم ترجمته المحفوظة على طول
+  const hint = /^lc_[A-Za-z0-9]{20}$/.test(String(b.vid || "")) ? String(b.vid) : null;
+  if (hint && hint !== vid && ((await findSubs(env, hint, src)) || (await env.BUCKET.head(activeKey(hint, src))))) vid = hint;
   const title = String(b.title || "").replace(/\.[A-Za-z0-9]{2,4}$/, "").slice(0, 200);
   const meta = { video_id: vid, source: src, platform: "local", title, duration: dur };
   // نفس المقطع مترجم من قبل؟ ما يحتاج رفع
@@ -266,6 +269,18 @@ async function createUpload(request, env) {
     await putJSON(env, jobKey(id), { id, ...meta, media_url: "", status: "done", cached: have, stage: "جاهز ✓", progress: 1,
       ready_until: 1e9, media_ready: true, created: Date.now(), updated: Date.now() });
     return json({ job_id: id, video_id: vid, platform: "local", cached: true });
+  }
+  // نفس المقطع يتترجم الحين؟ نرجّع نفس المهمة، ونقول للجوال وش القطع اللي ما وصلت (لو الرفع وقف)
+  const activeObj = await env.BUCKET.get(activeKey(vid, src));
+  if (activeObj) {
+    const existing = await getJSON(env, jobKey(await activeObj.text()));
+    if (existing && existing.platform === "local" && ["queued", "running"].includes(checkTimeouts(existing).status)) {
+      const m = String(existing.media_url || "").match(/^upload:[a-z0-9]+:([0-9.,]+):/);
+      const starts = m ? m[1].split(",").map(Number) : [];
+      const missing = [];
+      for (let n = 0; n < (existing.parts || 0); n++) if (!(await env.BUCKET.head(`upl/${existing.id}/${n}`))) missing.push(n);
+      return json({ job_id: existing.id, video_id: vid, platform: "local", cached: false, active: true, starts, missing });
+    }
   }
   const day = `limits/${new Date().toISOString().slice(0, 10)}.json`;
   const lim = (await getJSON(env, day)) || { total: 0 };

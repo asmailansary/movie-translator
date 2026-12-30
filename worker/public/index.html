@@ -47,6 +47,10 @@ h2{font-size:17px;margin:26px 2px 12px;display:flex;align-items:center;gap:6px}
 .fav .bar i{display:block;height:100%;background:var(--accent)}
 .fav .x{position:absolute;top:6px;left:6px;width:28px;height:28px;border-radius:50%;border:0;background:#000a;color:#fff;font-size:16px;line-height:28px;padding:0}
 .empty{color:var(--muted);font-size:14px;line-height:1.8;text-align:center;padding:18px 8px}
+.pick{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-end;justify-content:center;z-index:50;padding:16px}
+.pickbox{width:100%;max-width:520px;display:flex;flex-direction:column;gap:10px;text-align:center}
+.pickbox b{font-size:18px}.pickbox p{margin:0;color:var(--muted);font-size:14px;line-height:1.7}
+.pickbox .link{margin-top:2px}
 .phone{display:flex;flex-direction:column;align-items:center;gap:2px;width:100%;margin-top:10px;border:1px solid var(--line);background:var(--surface2);border-radius:14px;padding:12px;font-weight:600;font-size:16px;color:var(--text)}
 .phone small{font-weight:400;font-size:12px;color:var(--muted)}
 .phone:disabled{opacity:.6}
@@ -136,6 +140,12 @@ body.cinema .top,body.cinema .status{display:none}
   <div class="grid" id="favs"></div>
   <p class="empty hidden" id="favEmpty">ما حفظت شي للحين. وانت تتفرج اضغط ❤️ ويبقى الفيديو هنا مترجم وجاهز.</p>
   <div class="foot"><button class="link" id="logoutBtn" type="button">تسجيل خروج من هالجهاز</button></div>
+  <div class="pick hidden" id="pickSheet"><div class="pickbox card">
+    <b>📱 اختر نفس المقطع من جوالك</b>
+    <p>الترجمة محفوظة هنا، بس الفيديو نفسه في جوالك. اختره من مكتبة الصور أو الملفات وتشتغل الترجمة عليه على طول.</p>
+    <button class="go" type="button" id="pickGo">اختيار المقطع</button>
+    <button class="link" type="button" id="pickNo">إلغاء</button>
+  </div></div>
 </main>
 
 <section id="watch" class="hidden">
@@ -298,16 +308,16 @@ window.LocalAudio = (() => {
     return new Blob([out], { type: "audio/aac" });
   }
 
-  async function extract(file) {
+  async function extract(file, fixed) {
     const moov = await readMoov(file); if (!moov) { extract.why = "nomoov"; return null; }
     const t = parse(moov); if (t.err) { extract.why = t.err; console.log("local audio:", t.err); return null; }
     const cfg = adtsCfg(t.asc), dur = t.times[t.cnt] / t.ts;
-    const bounds = [0]; let b = 120, step = 300;   // أول دقيقتين، بعدها ٥ دقايق، وبعدها ١٠ (نفس تقطيع الترجمة)
-    while (b < dur - 5) { bounds.push(b); b += step; step = 600; }
+    const bounds = fixed && fixed.length ? fixed.slice() : [0];   // أول دقيقتين، بعدها ٥ دقايق، وبعدها ١٠ (نفس تقطيع الترجمة)
+    if (!(fixed && fixed.length)) { let b = 120, step = 300; while (b < dur - 5) { bounds.push(b); b += step; step = 600; } }
     const idx = bounds.map((x) => lowerBound(t.times, t.cnt, x * t.ts));
     const starts = idx.map((i, k) => (k ? +(t.times[i] / t.ts).toFixed(3) : 0));
     const fp = `aac|${Math.round(dur)}|${t.cnt}|` + Array.from(t.sizes.subarray(0, 300)).join(",");
-    return { ext: "aac", duration: dur, starts, fp, parts: idx.length,
+    return { method: "fast", ext: "aac", duration: dur, starts, fp, parts: idx.length,
       part: (k) => build(file, t, cfg, idx[k], k + 1 < idx.length ? idx[k + 1] : t.cnt) };
   }
   // الطريقة الثانية: ffmpeg داخل المتصفح نفسه (يفهم أي صيغة: HEVC, MKV, WebM, AC-3…)
@@ -324,7 +334,7 @@ window.LocalAudio = (() => {
     })().catch((e) => { ffP = null; throw e; });
     return ffP;
   }
-  async function viaFFmpeg(file) {
+  async function viaFFmpeg(file, fixed) {
     const ff = await ffmpegReady();
     const dir = "/in" + Math.random().toString(36).slice(2, 8);
     await ff.createDir(dir);
@@ -333,8 +343,8 @@ window.LocalAudio = (() => {
     await ff.ffprobe(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", inp, "-o", "/dur.txt"]);
     const dur = parseFloat(new TextDecoder().decode(await ff.readFile("/dur.txt"))) || 0;
     if (!(dur > 0)) throw new Error("dur");
-    const starts = [0]; let b = 120, step = 300;
-    while (b < dur - 5) { starts.push(b); b += step; step = 600; }
+    const starts = fixed && fixed.length ? fixed.slice() : [0];
+    if (!(fixed && fixed.length)) { let b = 120, step = 300; while (b < dur - 5) { starts.push(b); b += step; step = 600; } }
     let chain = Promise.resolve();   // ffmpeg يشتغل على وحدة وحدة
     const part = (k) => {
       const run = chain.then(async () => {
@@ -349,7 +359,7 @@ window.LocalAudio = (() => {
       chain = run.catch(() => {});
       return run;
     };
-    return { ext: "aac", duration: dur, starts, parts: starts.length, part, fp: `ff|${file.name}|${file.size}|${Math.round(dur)}` };
+    return { method: "ff", ext: "aac", duration: dur, starts, parts: starts.length, part, fp: `ff|${file.name}|${file.size}|${Math.round(dur)}` };
   }
   function raw(file, dur) {
     const m = (file.name || "").toLowerCase().match(/\.(mp3|m4a|wav)$/);
@@ -409,7 +419,7 @@ window.LocalAudio = (() => {
     $("#home").classList.remove("hidden");
     const last = store.get("last", null);
     $("#lastBtn").classList.toggle("hidden", !last);
-    if (last) $("#lastTitle").textContent = last.title || last.url;
+    if (last) $("#lastTitle").textContent = (last.platform === "local" ? showTitle(last.title, last.duration) : last.title) || last.url;
     loadFavs();
   }
   async function loadFavs() {
@@ -424,10 +434,10 @@ window.LocalAudio = (() => {
       const p = el.querySelector(".pic");
       if (pic) { const im = new Image(); im.onload = () => { p.style.backgroundImage = `url("${pic}")`; p.querySelector(".em").remove(); }; im.src = pic; }
       else p.querySelector(".em").textContent = "📱";
-      el.querySelector(".t").textContent = f.title || f.url;
+      el.querySelector(".t").textContent = (f.platform === "local" ? showTitle(f.title, f.duration) : f.title) || f.url;
       el.querySelector(".bar i").style.width = (f.duration ? Math.min(100, (f.position / f.duration) * 100) : 0) + "%";
       el.querySelector(".open").onclick = () => f.platform === "local"
-        ? pickLocal({ at: f.position || 0, expect: f.duration || 0, source: f.source || "auto" })
+        ? askLocal({ at: f.position || 0, vid: f.video_id, source: f.source || "auto" })
         : start(f.url, f.position || 0, f.source || "auto");
       el.querySelector(".x").onclick = async () => {
         if (!confirm("تشيله من المحفوظة؟")) return;
@@ -440,13 +450,17 @@ window.LocalAudio = (() => {
   $("#form").onsubmit = (e) => { e.preventDefault(); const u = $("#url").value.trim(); if (u) start(u, 0); };
   $("#lastBtn").onclick = () => {
     const l = store.get("last", null); if (!l) return;
-    if (l.platform === "local") pickLocal({ at: l.position || 0, expect: l.duration || 0, source: l.source || "auto" });
+    if (l.platform === "local") askLocal({ at: l.position || 0, vid: l.vid, source: l.source || "auto" });
     else start(l.url, l.position || 0, l.source || "auto");
   };
 
   // ───── مقطع من الجوال
   let pickOpts = null;
   function pickLocal(o) { pickOpts = o || {}; $("#fileIn").value = ""; $("#fileIn").click(); }
+  // من المحفوظة: نوضّح له وش يختار قبل ما تطلع خيارات الجوال
+  function askLocal(o) { pickOpts = o || {}; $("#pickSheet").classList.remove("hidden"); }
+  $("#pickGo").onclick = () => { $("#pickSheet").classList.add("hidden"); $("#fileIn").value = ""; $("#fileIn").click(); };
+  $("#pickNo").onclick = () => $("#pickSheet").classList.add("hidden");
   $("#phoneBtn").onclick = () => pickLocal({ at: 0, source: $("#lang").value });
   $("#fileIn").onchange = () => { const f = $("#fileIn").files[0]; if (f) startLocal(f, pickOpts || {}); };
   const metaDuration = (url) => new Promise((res) => {
@@ -471,21 +485,33 @@ window.LocalAudio = (() => {
         if (file.size > 95 * 1024 * 1024) throw new Error(`ما قدرنا نطلّع الصوت من هالمقطع 😕 (رمز: ${why})`);
         ex = LocalAudio.raw(file, await metaDuration(url));
       }
-      if (o.expect && ex.duration && Math.abs(o.expect - ex.duration) > 3 &&
-          !confirm("هذا شكله مو نفس المقطع المحفوظ 🤔 نترجمه كمقطع جديد؟")) { URL.revokeObjectURL(url); return; }
       const source = o.source || $("#lang").value;
-      const r = await api("/api/uploads", { method: "POST", body: JSON.stringify({ ext: ex.ext, starts: ex.starts, duration: ex.duration, fp: ex.fp, title: file.name, source }) });
+      const name = niceName(file.name, ex.duration);
+      const r = await api("/api/uploads", { method: "POST", body: JSON.stringify({ ext: ex.ext, starts: ex.starts, duration: ex.duration, fp: ex.fp, title: name, source, vid: o.vid || "" }) });
       if (needLogin(r)) return;
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || "صار شي غلط 😕");
-      openWatch({ id: d.job_id, vid: d.video_id, platform: "local", url: "", source, src: url, duration: ex.duration, name: file.name }, o.at || 0);
-      if (!d.cached) uploadParts(d.job_id, ex);
+      openWatch({ id: d.job_id, vid: d.video_id, platform: "local", url: "", source, src: url, duration: ex.duration, name }, o.at || 0);
+      if (d.active) {   // نفس المقطع يتترجم الحين: نكمّل رفع القطع اللي ما وصلت بس
+        if (d.missing && d.missing.length && d.starts && d.starts.length) {
+          const same = d.starts.length === ex.starts.length && d.starts.every((x, i) => Math.abs(x - ex.starts[i]) < 0.05);
+          const ex2 = same ? ex : await (ex.method === "fast" ? LocalAudio.extract(file, d.starts) : LocalAudio.viaFFmpeg(file, d.starts)).catch(() => null);
+          if (ex2) uploadParts(d.job_id, ex2, d.missing);
+        }
+      } else if (!d.cached) uploadParts(d.job_id, ex);
     } catch (e) { if (url) URL.revokeObjectURL(url); showErr(e.message); }
     finally { btn.disabled = false; btn.innerHTML = label; }
   }
+  // اسم الملف من مكتبة الصور يجي أرقام عشوائية: نعطيه اسم مفهوم
+  function niceName(n, dur) {
+    const base = String(n || "").replace(/\.[A-Za-z0-9]{2,4}$/, "");
+    return !base || /^[-\d_ .]+$/.test(base) || /^(trim|IMG|VID|RPReplay)[._-]/i.test(base) ? `مقطع من جوالي (${fmt(dur || 0)})` : base;
+  }
+  const showTitle = (t, dur) => (/^[-\d_ .]+$/.test(String(t || "")) ? niceName(t, dur) : t);
   let upState = null;
-  async function uploadParts(id, ex) {
-    const st = upState = { id, done: 0, total: ex.parts, err: "" };
+  async function uploadParts(id, ex, only) {
+    const list = only && only.length ? only.slice().sort((a, b) => a - b) : null;
+    const st = upState = { id, done: list ? ex.parts - list.length : 0, total: ex.parts, err: "" };
     const send = async (k) => {
       for (let a = 0; a < 4; a++) {
         try {
@@ -499,9 +525,10 @@ window.LocalAudio = (() => {
       throw new Error("الرفع وقف 📶 تأكد من النت وافتح المقطع من جديد");
     };
     try {
-      await send(0);   // أول دقيقتين أول عشان الترجمة تبدأ على طول
+      const todo = list || Array.from({ length: ex.parts }, (_, k) => k);
+      await send(todo[0]);   // أول قطعة ناقصة أول (عادة أول دقيقتين) عشان الترجمة تمشي على طول
       let next = 1;
-      const w = async () => { while (next < ex.parts) await send(next++); };
+      const w = async () => { while (next < todo.length) await send(todo[next++]); };
       await Promise.all([w(), w()]);
     } catch (e) { st.err = e.message === "stop" ? "" : e.message; }
   }
@@ -565,7 +592,7 @@ window.LocalAudio = (() => {
       if (my !== job) return;
       if (d.since === segs.length) segs.push(...(d.segments || []));
       readyUntil = d.ready_until || 0; status = d.status;
-      if (d.title && d.title !== title) { title = d.title; $("#ttl").textContent = title; const l = store.get("last", {}); store.set("last", { ...l, title }); }
+      if (d.title && d.title !== title) { title = job.platform === "local" ? showTitle(d.title, d.duration) : d.title; $("#ttl").textContent = title; const l = store.get("last", {}); store.set("last", { ...l, title }); }
       if (d.duration) duration = d.duration;
       if (d.aspect) setAspect(d.aspect);
       if (d.media_ready && !mediaReady && job.platform === "web") { mediaReady = true; player.setSrc(d.media_path); }
