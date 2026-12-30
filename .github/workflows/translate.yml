@@ -80,14 +80,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > /tmp/warp.sh <<'SH'
-          set -e
           cd /tmp
+          trap '[ -f /tmp/warp_ok ] || touch /tmp/warp_failed' EXIT
+          set -e
           gh release download -R ViRb3/wgcf --pattern '*linux_amd64' -O wgcf --clobber
           gh release download -R whyvl/wireproxy --pattern '*linux_amd64.tar.gz' -O wp.tgz --clobber
           tar xzf wp.tgz wireproxy
           chmod +x wgcf wireproxy
-          yes | ./wgcf register --accept-tos >/dev/null
-          ./wgcf generate >/dev/null
+          ok=""
+          for t in 1 2 3 4 5 6; do
+            rm -f wgcf-account.toml wgcf-profile.conf
+            if yes | ./wgcf register --accept-tos >/dev/null 2>reg.err && ./wgcf generate >/dev/null 2>>reg.err; then ok=1; break; fi
+            echo "register try $t: $(tail -c 200 reg.err)"; sleep $((t*3))
+          done
+          [ -n "$ok" ] || { touch /tmp/warp_failed; exit 1; }
           printf 'WGConfig = /tmp/wgcf-profile.conf\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n' > wp.conf
           nohup ./wireproxy -c wp.conf > wp.log 2>&1 &
           for i in $(seq 1 90); do
@@ -96,6 +102,7 @@ jobs:
             fi
             sleep 1
           done
+          echo "wireproxy: $(tail -3 wp.log | tr '\n' ' ')"; touch /tmp/warp_failed
           SH
           GH_TOKEN="$GH_TOKEN" nohup bash /tmp/warp.sh > /tmp/warp_setup.log 2>&1 &
           echo "YTDLP_PROXY=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"

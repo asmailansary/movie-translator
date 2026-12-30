@@ -218,8 +218,11 @@ def ydl_download(url, workdir: Path, stem, fmt, download=True):
         cf.write_text(YT_COOKIES)
         opts["cookiefile"] = str(cf)
     # مباشرة أول (أسرع)، وبعدها عن طريق WARP لو الموقع منعنا
-    routes = [_ROUTE["proxy"]] if _ROUTE["proxy"] is not None else list(dict.fromkeys(["", os.environ.get("YTDLP_PROXY", "").strip()]))
     is_yt = "youtube.com" in url or "youtu.be" in url
+    warp = os.environ.get("YTDLP_PROXY", "").strip()
+    # يوتيوب يمنع عناوين GitHub دايماً تقريباً → WARP أول؛ باقي المواقع مباشرة أول (أسرع)
+    order = [warp, ""] if is_yt else ["", warp]
+    routes = [_ROUTE["proxy"]] if _ROUTE["proxy"] is not None else list(dict.fromkeys(order))
     # "generic" = لو قارئ الموقع الخاص فشل، نقرا الصفحة نفسها ونطلع الفيديو منها
     clients = [None, ["tv", "web_embedded"], ["mweb", "web_safari"]] if is_yt else [None, "generic"]
     last = None
@@ -267,14 +270,25 @@ def ydl_download(url, workdir: Path, stem, fmt, download=True):
     raise last
 
 
-def wait_warp(limit=75):
-    """ننتظر WARP (يشتغل بالخلفية) لين يجهز."""
+_WARP_NOTE = {"said": False}
+
+
+def wait_warp(limit=100):
+    """ننتظر WARP (يشتغل بالخلفية) لين يجهز، ونوقف على طول لو فشل."""
     t = time.time()
     while time.time() - t < limit:
         if os.path.exists("/tmp/warp_ok"):
             return True
-        time.sleep(2)
-    print("::warning::WARP ما جهز")
+        if os.path.exists("/tmp/warp_failed"):
+            break
+        time.sleep(1)
+    if not _WARP_NOTE["said"]:
+        _WARP_NOTE["said"] = True
+        try:
+            log = Path("/tmp/warp_setup.log").read_text()[-600:].replace("\n", " | ")
+        except OSError:
+            log = ""
+        print(f"::warning::WARP ما جهز: {log}")
     return False
 
 
@@ -306,8 +320,6 @@ def duration_of(path: Path) -> float:
 
 def stream_first_chunk(info, workdir: Path):
     """أول دقيقتين نسحبها مباشرة من رابط الصوت بدون ما ننتظر الملف كامل (أسرع بداية)."""
-    if info.get("_proxy"):
-        return None
     f = info
     if not f.get("url"):
         fs = info.get("requested_formats") or []
@@ -315,12 +327,41 @@ def stream_first_chunk(info, workdir: Path):
     url = f.get("url")
     if not url or not url.startswith("http"):
         return None
-    hdrs = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or info.get("http_headers") or {}).items())
+    headers = dict(f.get("http_headers") or info.get("http_headers") or {})
     out = workdir / "c000.mp3"
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-rw_timeout", "20000000"]
+    src = url
+    if info.get("_proxy"):
+        # ffmpeg ما يعرف يمر من WARP، فنسحب أول جزء من الملف بنفسنا ونفكه
+        if (f.get("protocol") or "https") not in ("https", "http") or f.get("vcodec") not in (None, "none"):
+            return None
+        import requests
+        abr = f.get("abr") or f.get("tbr") or 160
+        nbytes = int(abr * 125 * (FIRST_CHUNK + 25)) + 200_000
+        px = info["_proxy"].replace("socks5://", "socks5h://")
+        try:
+            with requests.get(url, headers={**headers, "Range": f"bytes=0-{nbytes}"}, proxies={"http": px, "https": px},
+                              timeout=60, stream=True) as r:
+                if r.status_code not in (200, 206):
+                    return None
+                part = workdir / f"c000.part.{f.get('ext') or 'bin'}"
+                with open(part, "wb") as fh:
+                    got = 0
+                    for b in r.iter_content(256 * 1024):
+                        fh.write(b)
+                        got += len(b)
+                        if got > nbytes:
+                            break
+            src, headers = str(part), {}
+        except Exception as e:  # noqa: BLE001
+            print(f"::warning::أول جزء عن طريق WARP ما نزل: {str(e)[:200]}")
+            return None
+    hdrs = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if src.startswith("http"):
+        cmd += ["-rw_timeout", "20000000"]
     if hdrs:
         cmd += ["-headers", hdrs]
-    cmd += ["-i", url, "-t", str(FIRST_CHUNK), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(out)]
+    cmd += ["-i", src, "-t", str(FIRST_CHUNK), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(out)]
     try:
         r = subprocess.run(cmd, timeout=120)
     except subprocess.TimeoutExpired:
@@ -771,7 +812,8 @@ def run():
     media_state, media_thread = {}, None
 
     url = MEDIA_URL or f"https://www.youtube.com/watch?v={VIDEO_ID}"
-    audio_fmt = "bestaudio/best" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
+    # للكلام يكفي صوت خفيف (أسرع تحميل بكثير)
+    audio_fmt = "249/250/ba[abr<=96]/139/ba/b" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
     st, audio_ready = {}, threading.Event()
     for d in ("a", "q", "v"):
         (workdir / d).mkdir()
@@ -847,9 +889,11 @@ def run():
                 if "err" in vres:
                     raise vres["err"]
                 st["audio"] = vres["v"][0]
-            if first and first[2] < FIRST_CHUNK - 1:
-                return
-            make_chunks(st["audio"], workdir, chunk_q, start=FIRST_CHUNK if first else 0)
+            if first:
+                total = duration_of(st["audio"])
+                if total and first[2] >= total - 1:   # الفيديو كله أقصر من أول جزء
+                    return
+            make_chunks(st["audio"], workdir, chunk_q, start=first[2] if first else 0)
         except Exception as e:  # noqa: BLE001
             chunk_q.put(e)
         finally:
