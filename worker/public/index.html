@@ -299,8 +299,8 @@ window.LocalAudio = (() => {
   }
 
   async function extract(file) {
-    const moov = await readMoov(file); if (!moov) return null;
-    const t = parse(moov); if (t.err) { console.log("local audio:", t.err); return null; }
+    const moov = await readMoov(file); if (!moov) { extract.why = "nomoov"; return null; }
+    const t = parse(moov); if (t.err) { extract.why = t.err; console.log("local audio:", t.err); return null; }
     const cfg = adtsCfg(t.asc), dur = t.times[t.cnt] / t.ts;
     const bounds = [0]; let b = 120, step = 300;   // أول دقيقتين، بعدها ٥ دقايق، وبعدها ١٠ (نفس تقطيع الترجمة)
     while (b < dur - 5) { bounds.push(b); b += step; step = 600; }
@@ -310,11 +310,52 @@ window.LocalAudio = (() => {
     return { ext: "aac", duration: dur, starts, fp, parts: idx.length,
       part: (k) => build(file, t, cfg, idx[k], k + 1 < idx.length ? idx[k + 1] : t.cnt) };
   }
+  // الطريقة الثانية: ffmpeg داخل المتصفح نفسه (يفهم أي صيغة: HEVC, MKV, WebM, AC-3…)
+  // ما يفك الفيديو أبد، يقرا الصوت بس ويضغطه خفيف. يتحمّل أول مرة (~٣٥ ميغا) وبعدها من الكاش.
+  let ffP = null;
+  function ffmpegReady() {
+    if (!ffP) ffP = (async () => {
+      const V = "0.13.0", base = "https://cdn.jsdelivr.net/npm/@ffmpeg";
+      const { FFmpeg } = await import(`${base}/ffmpeg@${V}/dist/esm/index.js`);
+      const w = URL.createObjectURL(new Blob([`import "${base}/ffmpeg@${V}/dist/esm/worker.js";`], { type: "text/javascript" }));
+      const ff = new FFmpeg();
+      await ff.load({ classWorkerURL: w, coreURL: `${base}/core@${V}/dist/esm/ffmpeg-core.js`, wasmURL: `${base}/core@${V}/dist/esm/ffmpeg-core.wasm` });
+      return ff;
+    })().catch((e) => { ffP = null; throw e; });
+    return ffP;
+  }
+  async function viaFFmpeg(file) {
+    const ff = await ffmpegReady();
+    const dir = "/in" + Math.random().toString(36).slice(2, 8);
+    await ff.createDir(dir);
+    await ff.mount("WORKERFS", { files: [file] }, dir);
+    const inp = `${dir}/${file.name}`;
+    await ff.ffprobe(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", inp, "-o", "/dur.txt"]);
+    const dur = parseFloat(new TextDecoder().decode(await ff.readFile("/dur.txt"))) || 0;
+    if (!(dur > 0)) throw new Error("dur");
+    const starts = [0]; let b = 120, step = 300;
+    while (b < dur - 5) { starts.push(b); b += step; step = 600; }
+    let chain = Promise.resolve();   // ffmpeg يشتغل على وحدة وحدة
+    const part = (k) => {
+      const run = chain.then(async () => {
+        const s = starts[k], len = (k + 1 < starts.length ? starts[k + 1] : dur) - s, out = `/p${k}.aac`;
+        const ret = await ff.exec(["-ss", String(s), "-t", String(len + 0.05), "-i", inp, "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000",
+          "-c:a", "aac", "-b:a", "40k", "-f", "adts", out]);
+        const data = await ff.readFile(out).catch(() => null);
+        await ff.deleteFile(out).catch(() => {});
+        if (ret !== 0 || !data || data.length < 200) throw new Error("ffmpeg " + ret);
+        return new Blob([data], { type: "audio/aac" });
+      });
+      chain = run.catch(() => {});
+      return run;
+    };
+    return { ext: "aac", duration: dur, starts, parts: starts.length, part, fp: `ff|${file.name}|${file.size}|${Math.round(dur)}` };
+  }
   function raw(file, dur) {
     const m = (file.name || "").toLowerCase().match(/\.(mp3|m4a|wav)$/);
     return { ext: m ? m[1] : "bin", duration: dur || 0, starts: [0], parts: 1, fp: `raw|${file.name}|${file.size}|${Math.round(dur || 0)}`, part: async () => file };
   }
-  return { extract, raw };
+  return { extract, viaFFmpeg, raw };
 })();
 </script>
 <script>
@@ -420,9 +461,14 @@ window.LocalAudio = (() => {
     let url = "";
     try {
       url = URL.createObjectURL(file);
-      let ex = await LocalAudio.extract(file).catch((e) => { console.log(e); return null; });
+      let ex = await LocalAudio.extract(file).catch((e) => { LocalAudio.extract.why = String(e).slice(0, 40); return null; });
+      let why = LocalAudio.extract.why || "";
+      if (!ex) {   // صيغة ثانية: نطلّع الصوت بـ ffmpeg داخل الجوال
+        btn.textContent = "نجهّز أداة الصوت… أول مرة تاخذ شوي ⏳";
+        ex = await LocalAudio.viaFFmpeg(file).catch((e) => { why += " / ff:" + String(e && e.message || e).slice(0, 60); console.log(e); return null; });
+      }
       if (!ex) {
-        if (file.size > 95 * 1024 * 1024) throw new Error("ما قدرنا نطلّع الصوت من هالمقطع 😕 جرّب مقطع MP4 أو MOV");
+        if (file.size > 95 * 1024 * 1024) throw new Error(`ما قدرنا نطلّع الصوت من هالمقطع 😕 (رمز: ${why})`);
         ex = LocalAudio.raw(file, await metaDuration(url));
       }
       if (o.expect && ex.duration && Math.abs(o.expect - ex.duration) > 3 &&
