@@ -546,6 +546,9 @@ def _whisper_call(path: Path, model, language=None):
               ("timestamp_granularities[]", "segment"), ("timestamp_granularities[]", "word")]
     if language:
         fields.append(("language", language))
+    # Whisper يشيل الأصوات (آه، أوه، ضحك) إلا لو شاف مثلها بالبرومبت (بس لما اللغة معروفة، عشان ما يميل للإنجليزي)
+    if language:
+        fields.append(("prompt", WHISPER_PROMPT))
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
                  f"Content-Type: audio/mpeg\r\n\r\n".encode() + path.read_bytes() + b"\r\n")
@@ -555,6 +558,9 @@ def _whisper_call(path: Path, model, language=None):
                 b"".join(parts), service="Groq")
 
 
+WHISPER_PROMPT = "Umm, ahh... oh! Mm-hmm. Ahh, ahh. Ugh. Haha. Oh my God. Hmm, yeah... Ow! Ahhh!"
+SOUND_ONLY = re.compile(r"^[\s,.!?…*\[\]()-]*((u+h*m+|a+h+|o+h+|m+h*m*|h+m+|u+g+h+|ha(ha)+h?|he(he)+|ow+|ouch|wow|oops|shh+|ahem|whoa|yeah|yes|oh my god|"
+                        r"\w+ing|laughs?|sighs?|moans?|groans?|gasps?|screams?|grunts?|giggles?|chuckles?|cries|sobs?|panting)[\s,.!?…*\[\]()-]*)+$", re.I)
 MAX_LINE_SECONDS = 6.0
 MAX_LINE_CHARS = 90
 PAUSE_BREAK = 0.9
@@ -608,7 +614,8 @@ def build_lines(segments, words):
     for seg in segments:
         text = (seg.get("text") or "").strip()
         nsp, alp, cr = float(seg.get("no_speech_prob") or 0), float(seg.get("avg_logprob") or 0), float(seg.get("compression_ratio") or 0)
-        junk = (nsp > 0.85 or (nsp > 0.5 and alp < -0.7) or alp < -1.25 or cr > 2.6
+        sound = bool(SOUND_ONLY.match(text)) and nsp < 0.97   # آه، أوه، ضحك… نخليها حتى لو Whisper شاكّ إنها كلام
+        junk = (not sound and (nsp > 0.85 or (nsp > 0.5 and alp < -0.7) or alp < -1.25) or cr > 2.6
                 or HALLUCINATIONS.match(re.sub(r"[\s!.,…]+$", "", text).strip())
                 or re.search(r"©|www\.|\.com\b|subtitle|caption|^[♪¶\s]+$", text, re.I))
         s0, s1 = float(seg["start"]), float(seg["end"])
@@ -722,17 +729,20 @@ def build_system_prompt(title):
               "- إذا الجملة الأصلية مقطوعة أو غير مفهومة أو شكلها غلط تفريغ (كلام ما له علاقة بالسياق مثل «شكراً للمشاهدة» وسط فلم)، رجّع لها نص فاضي \"\".",
               "- ترجم المعنى والإحساس بالضبط مثل ما يقصده المتكلم، مو كلمة بكلمة.",
               "- كل جملة لازم تنترجم مهما كان محتواها: الشتائم والكلام البذيء والجنسي والعنيف ترجمها بنفس قوتها بأقرب مقابل نجدي يقوله الشباب فعلاً.",
+              "- الشتيمة الصريحة تنترجم بشتيمة نجدية صريحة بنفس المستوى بالضبط، والكلمة الجنسية الصريحة بالكلمة العامية الصريحة اللي تقابلها. ممنوع تقلبها لكلمة أخف، أو تلمّح لها، أو تلف عليها بكلام غير مباشر، أو تبدلها بكلمة مؤدبة أو فصحى.",
+              "- الكلام الخفيف يبقى خفيف والثقيل يبقى ثقيل: لا ترفع ولا تنزّل من قوة الكلام.",
               "- لا تخفف ولا تلطّف ولا تحذف ولا تحط نجوم أو نقاط بدل الكلمات، ولا تكتب ملاحظة أو اعتذار. هذي ترجمة أفلام للكبار والأمانة مطلوبة.",
               "- التلاعب بالألفاظ والنكت: ترجمها بنكتة نجدية توصل نفس الفكرة.",
               "- انتبه للمتكلم والمخاطَب: ذكر ولا أنثى، واحد ولا جماعة. اعرفها من الأسماء والضمائر وسياق الجمل قبل وبعد، واستخدم الصيغة الصح (تعبان/تعبانة، تبي/تبين، بطلّق/بتطلّق).",
-              "- كلمات التعجب القصيرة (Oh, Ah, Well, Hey) ترجمها بمقابلها (آه، أوه، طيب، هيه) أو احذفها لو ما لها معنى. لا تقلبها لمعنى ثاني.",
+              "- الأصوات وكلمات التعجب لازم تنكتب دايماً وما تنحذف أبد: Oh = أوه، Ah/Ahh = آه/آآه، Mm/Hmm = امم، Ugh = أفف، Wow = واو، Haha = ههههه، Shh = اششش، Ow/Ouch = آي، Hey = هيه، Well = طيب. كرر الحروف لو الصوت ممطوط (آآآه).",
+              "- الأصوات المكتوبة بين أقواس أو نجوم مثل [laughs] [sighs] [moans] [screams] *gasps* ترجمها بين قوسين: (يضحك) (يتنهد) (يتأوه) (يصرخ) (يشهق)، وبصيغة المؤنث لو المتكلمة بنت.",
               "- الجملة اللي تنقسم على أكثر من سطر ورا بعض: افهمها كاملة من السطور اللي قبل وبعد، وترجمها جملة نجدية طبيعية وحدة، ووزّعها على نفس السطور بنفس الترتيب بحيث كل سطر يحمل الجزء اللي يقابله ويكون مفهوم.",
               "- الأسئلة القصيرة والردود المختصرة ترجمها بنفس قصدها في الموقف (مثلاً «Robbing a bank?» = «وهو يسرق بنك؟»).",
               "", "قواعد عامة:",
               "- الجملة قصيرة وتنقرأ بسرعة على الشاشة.",
               "- أسماء الأشخاص والأماكن تكتبها بالحروف العربية.",
               "- الأرقام والمبالغ والأوقات تنقلها مثل ما هي.",
-              '- إذا كان النص أصوات أو موسيقى بدون كلام أو كلام غير مفهوم، رجّع نص فاضي "".',
+              '- إذا كان النص موسيقى بس أو رموز بدون معنى، رجّع نص فاضي "". أما الأصوات اللي يطلعها الشخص (آه، ضحك، تنهيدة، صراخ) فتنكتب مثل ما فوق.',
               "- عدد الأسطر ثابت: كل رقم i له ترجمة وحدة بالضبط وبنفس الترتيب (حتى لو وزّعت جملة على أكثر من سطر).",
               '- رجّع JSON فقط بهذا الشكل بدون أي كلام ثاني: [{"i": 0, "ar": "..."}, {"i": 1, "ar": "..."}]']
     return "\n".join(lines)
