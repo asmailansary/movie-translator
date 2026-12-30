@@ -247,6 +247,14 @@ async function createUpload(request, env) {
   if (!env.GH_TOKEN || !env.INGEST_SECRET) return json({ error: "الأداة ناقصها إعدادات 🛠️" }, 503);
   let b = {};
   try { b = JSON.parse((await request.text()).slice(0, 20000) || "{}"); } catch { return json({ error: "طلب غير صالح" }, 400); }
+  const src0 = LANGS.includes(b.source) ? b.source : "auto";
+  const hint0 = /^lc_[A-Za-z0-9]{20}$/.test(String(b.vid || "")) ? String(b.vid) : null;
+  // فتح مقطع محفوظ: ما نحتاج نطلّع الصوت من جديد، نرجّع الترجمة المحفوظة أو المهمة الشغالة على طول
+  if (b.reopen) {
+    if (!hint0) return json({ need: true });
+    const r = await reopenLocal(env, hint0, src0);
+    return json(r || { need: true });
+  }
   const ext = UP_EXT.includes(b.ext) ? b.ext : null;
   const starts = Array.isArray(b.starts) ? b.starts.map(Number) : [];
   const dur = Number(b.duration) || 0;
@@ -259,11 +267,11 @@ async function createUpload(request, env) {
   let vid = "lc_" + [...h.slice(0, 20)].map((x) => B62[x % 62]).join("");
   // فتحه من المحفوظة: الجوال ممكن يعطي نفس المقطع بشكل مختلف كل مرة، فنستخدم ترجمته المحفوظة على طول
   const hint = /^lc_[A-Za-z0-9]{20}$/.test(String(b.vid || "")) ? String(b.vid) : null;
-  if (hint && hint !== vid && ((await findSubs(env, hint, src)) || (await env.BUCKET.head(activeKey(hint, src))))) vid = hint;
+  if (hint && hint !== vid && (b.force || (await findSubs(env, hint, src)) || (await env.BUCKET.head(activeKey(hint, src))))) vid = hint;
   const title = String(b.title || "").replace(/\.[A-Za-z0-9]{2,4}$/, "").slice(0, 200);
   const meta = { video_id: vid, source: src, platform: "local", title, duration: dur };
-  // نفس المقطع مترجم من قبل؟ ما يحتاج رفع
-  const have = await findSubs(env, vid, src);
+  // نفس المقطع مترجم من قبل؟ ما يحتاج رفع (إلا لو طلب يكمّل الناقص: force)
+  const have = b.force ? null : await findSubs(env, vid, src);
   if (have) {
     const id = newId();
     await putJSON(env, jobKey(id), { id, ...meta, media_url: "", status: "done", cached: have, stage: "جاهز ✓", progress: 1,
@@ -271,17 +279,8 @@ async function createUpload(request, env) {
     return json({ job_id: id, video_id: vid, platform: "local", cached: true });
   }
   // نفس المقطع يتترجم الحين؟ نرجّع نفس المهمة، ونقول للجوال وش القطع اللي ما وصلت (لو الرفع وقف)
-  const activeObj = await env.BUCKET.get(activeKey(vid, src));
-  if (activeObj) {
-    const existing = await getJSON(env, jobKey(await activeObj.text()));
-    if (existing && existing.platform === "local" && ["queued", "running"].includes(checkTimeouts(existing).status)) {
-      const m = String(existing.media_url || "").match(/^upload:[a-z0-9]+:([0-9.,]+):/);
-      const starts = m ? m[1].split(",").map(Number) : [];
-      const missing = [];
-      for (let n = 0; n < (existing.parts || 0); n++) if (!(await env.BUCKET.head(`upl/${existing.id}/${n}`))) missing.push(n);
-      return json({ job_id: existing.id, video_id: vid, platform: "local", cached: false, active: true, starts, missing });
-    }
-  }
+  const act = await activeLocal(env, vid, src);
+  if (act) return json(act);
   const day = `limits/${new Date().toISOString().slice(0, 10)}.json`;
   const lim = (await getJSON(env, day)) || { total: 0 };
   if (lim.total >= DAILY_MAX) return json({ error: `وصلت حد اليوم (${DAILY_MAX} فيديو) 😅 ارجع بكرة، والمحفوظ يفتح عادي` }, 429);
@@ -293,6 +292,30 @@ async function createUpload(request, env) {
     stage: "نرفع الصوت من جوالك 📤", progress: 0.01, aspect: 0, ready_until: 0, error: null, segments: [], media_ready: true,
     created: Date.now(), updated: Date.now() });
   return json({ job_id: id, video_id: vid, platform: "local", cached: false });
+}
+
+async function activeLocal(env, vid, src) {
+  const activeObj = await env.BUCKET.get(activeKey(vid, src));
+  if (!activeObj) return null;
+  const existing = await getJSON(env, jobKey(await activeObj.text()));
+  if (!existing || existing.platform !== "local" || !["queued", "running"].includes(checkTimeouts(existing).status)) return null;
+  const m = String(existing.media_url || "").match(/^upload:[a-z0-9]+:([0-9.,]+):/);
+  const starts = m ? m[1].split(",").map(Number) : [];
+  const missing = [];
+  for (let n = 0; n < (existing.parts || 0); n++) if (!(await env.BUCKET.head(`upl/${existing.id}/${n}`))) missing.push(n);
+  return { job_id: existing.id, video_id: vid, platform: "local", cached: false, active: true, starts, missing, duration: existing.duration || 0 };
+}
+
+async function reopenLocal(env, vid, src) {
+  const act = await activeLocal(env, vid, src);
+  if (act) return act;
+  const have = await findSubs(env, vid, src);
+  if (!have) return null;
+  const s = await getJSON(env, have);
+  const id = newId();
+  await putJSON(env, jobKey(id), { id, video_id: vid, source: src, platform: "local", title: s?.title || "", duration: s?.duration || 0,
+    media_url: "", status: "done", cached: have, stage: "جاهز ✓", progress: 1, ready_until: 1e9, media_ready: true, created: Date.now(), updated: Date.now() });
+  return { job_id: id, video_id: vid, platform: "local", cached: true, cover: s?.duration || 0 };
 }
 
 async function putUploadPart(request, env, id, n) {

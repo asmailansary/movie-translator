@@ -365,7 +365,9 @@ window.LocalAudio = (() => {
     const m = (file.name || "").toLowerCase().match(/\.(mp3|m4a|wav)$/);
     return { ext: m ? m[1] : "bin", duration: dur || 0, starts: [0], parts: 1, fp: `raw|${file.name}|${file.size}|${Math.round(dur || 0)}`, part: async () => file };
   }
-  return { extract, viaFFmpeg, raw };
+  // بعد ما نخلص نطفّي ffmpeg عشان ما ياكل ذاكرة الجوال وقت المشاهدة (سفاري يعيد تحميل الصفحة لو امتلت)
+  async function release() { const p = ffP; ffP = null; if (p) { try { (await p).terminate(); } catch {} } }
+  return { extract, viaFFmpeg, raw, release };
 })();
 </script>
 <script>
@@ -475,6 +477,19 @@ window.LocalAudio = (() => {
     let url = "";
     try {
       url = URL.createObjectURL(file);
+      const source = o.source || $("#lang").value;
+      // من المحفوظة: الترجمة جاهزة؟ نفتحها على طول بدون ما نطلّع الصوت مرة ثانية
+      if (o.vid) {
+        btn.textContent = "نفتح الترجمة… ⏳";
+        const r0 = await api("/api/uploads", { method: "POST", body: JSON.stringify({ reopen: true, vid: o.vid, source }) });
+        if (needLogin(r0)) return;
+        const d0 = await r0.json().catch(() => ({}));
+        if (r0.ok && d0.job_id && (d0.cached || (d0.active && !(d0.missing || []).length))) {
+          openWatch({ id: d0.job_id, vid: d0.video_id, platform: "local", url: "", source, src: url, duration: d0.duration || d0.cover || 0, name: "" }, o.at || 0);
+          return;
+        }
+        btn.textContent = "نطلّع الصوت من المقطع… ⏳";
+      }
       let ex = await LocalAudio.extract(file).catch((e) => { LocalAudio.extract.why = String(e).slice(0, 40); return null; });
       let why = LocalAudio.extract.why || "";
       if (!ex) {   // صيغة ثانية: نطلّع الصوت بـ ffmpeg داخل الجوال
@@ -485,9 +500,8 @@ window.LocalAudio = (() => {
         if (file.size > 95 * 1024 * 1024) throw new Error(`ما قدرنا نطلّع الصوت من هالمقطع 😕 (رمز: ${why})`);
         ex = LocalAudio.raw(file, await metaDuration(url));
       }
-      const source = o.source || $("#lang").value;
       const name = niceName(file.name, ex.duration);
-      const r = await api("/api/uploads", { method: "POST", body: JSON.stringify({ ext: ex.ext, starts: ex.starts, duration: ex.duration, fp: ex.fp, title: name, source, vid: o.vid || "" }) });
+      const r = await api("/api/uploads", { method: "POST", body: JSON.stringify({ ext: ex.ext, starts: ex.starts, duration: ex.duration, fp: ex.fp, title: name, source, vid: o.vid || "", force: Boolean(o.vid) }) });
       if (needLogin(r)) return;
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || "صار شي غلط 😕");
@@ -497,8 +511,10 @@ window.LocalAudio = (() => {
           const same = d.starts.length === ex.starts.length && d.starts.every((x, i) => Math.abs(x - ex.starts[i]) < 0.05);
           const ex2 = same ? ex : await (ex.method === "fast" ? LocalAudio.extract(file, d.starts) : LocalAudio.viaFFmpeg(file, d.starts)).catch(() => null);
           if (ex2) uploadParts(d.job_id, ex2, d.missing);
-        }
+          else LocalAudio.release();
+        } else LocalAudio.release();
       } else if (!d.cached) uploadParts(d.job_id, ex);
+      else LocalAudio.release();
     } catch (e) { if (url) URL.revokeObjectURL(url); showErr(e.message); }
     finally { btn.disabled = false; btn.innerHTML = label; }
   }
@@ -531,6 +547,7 @@ window.LocalAudio = (() => {
       const w = async () => { while (next < todo.length) await send(todo[next++]); };
       await Promise.all([w(), w()]);
     } catch (e) { st.err = e.message === "stop" ? "" : e.message; }
+    LocalAudio.release();
   }
   function showErr(m) { $("#formErr").textContent = m || ""; $("#formErr").classList.toggle("hidden", !m); }
 
