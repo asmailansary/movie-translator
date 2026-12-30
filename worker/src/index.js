@@ -73,6 +73,21 @@ async function logout(request, env) {
   return json({ ok: true }, 200, { "set-cookie": `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax` });
 }
 
+// رابط مؤقت موقّع للفيديو (مشغّل الآيفون أحياناً ما يرسل الكوكي مع قطع الفيديو)
+async function mediaSig(env, vid, exp) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(env.INGEST_SECRET || "x"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", k, enc.encode(`media.${vid}.${exp}`))).slice(0, 32);
+}
+async function mediaPath(env, vid) {
+  const exp = Math.floor(Date.now() / 1000) + 3 * 86400;
+  return `/m/${exp}.${await mediaSig(env, vid, exp)}/${vid}/index.m3u8`;
+}
+async function mediaTokenOk(env, vid, tok) {
+  const [exp, sig] = tok.split(".");
+  if (!/^\d{10}$/.test(exp) || +exp < Date.now() / 1000) return false;
+  return safeEqual(sig, await mediaSig(env, vid, exp));
+}
+
 // ───────── الروابط: يوتيوب، أو أي موقع ثاني ─────────
 const YT_ID = /^[A-Za-z0-9_-]{11}$/;
 function youtubeId(u) {
@@ -217,7 +232,8 @@ async function getJob(request, env, id, srt) {
   return json({ video_id: job.video_id, platform: job.platform, url: job.media_url, status: job.status,
     stage: job.status === "error" ? job.error : job.stage, error: job.error || null, progress: job.progress || 0,
     title: job.title || "", duration: job.duration || 0, aspect: job.aspect || 0, ready_until: job.ready_until || 0,
-    media_ready: Boolean(job.media_ready), total: segs.length, since, segments: segs.slice(since) });
+    media_ready: Boolean(job.media_ready), media_path: job.platform === "web" ? await mediaPath(env, job.video_id) : "",
+    total: segs.length, since, segments: segs.slice(since) });
 }
 
 // ───────── من GitHub (بكلمة السر الخاصة) ─────────
@@ -394,6 +410,11 @@ export default {
       m = path.match(/^\/api\/hls\/([a-f0-9]{12})\/([a-z0-9.]+)$/);
       if (m && method === "PUT") return ingestHls(request, env, m[1], m[2]);
 
+      m = path.match(new RegExp(`^/m/(\\d{10}\\.[a-f0-9]{32})/(${VID})/([a-z0-9.]+)$`));
+      if (m && (method === "GET" || method === "HEAD")) {
+        if (!(await mediaTokenOk(env, m[2], m[1]))) return new Response("", { status: 403 });
+        return serveHls(request, env, m[2], m[3]);
+      }
       const isApi = path.startsWith("/api/") || path.startsWith("/media/") || path.startsWith("/thumb/");
       if (!isApi) return env.ASSETS.fetch(request);
       // كل شي ثاني لصاحب الأداة بس

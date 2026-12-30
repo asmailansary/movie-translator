@@ -270,7 +270,7 @@ body.cinema .top,body.cinema .status{display:none}
       if (d.title && d.title !== title) { title = d.title; $("#ttl").textContent = title; const l = store.get("last", {}); store.set("last", { ...l, title }); }
       if (d.duration) duration = d.duration;
       if (d.aspect) setAspect(d.aspect);
-      if (d.media_ready && !mediaReady && job.platform === "web") { mediaReady = true; player.setSrc(`/media/${job.vid}/index.m3u8`); }
+      if (d.media_ready && !mediaReady && job.platform === "web") { mediaReady = true; player.setSrc(d.media_path); }
       setStatus(d.status === "error" ? d.error : d.stage, d.progress, d.status === "error");
       if (d.status === "done" && (job.platform === "youtube" || mediaReady)) { $("#status").classList.add("hidden"); return; }
       if (d.status === "error") return;
