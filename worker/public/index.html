@@ -490,7 +490,7 @@ window.LocalAudio = (() => {
         if (needLogin(r0)) return;
         const d0 = await r0.json().catch(() => ({}));
         if (r0.ok && d0.job_id && (d0.cached || (d0.active && !(d0.missing || []).length))) {
-          openWatch({ id: d0.job_id, vid: d0.video_id, platform: "local", url: "", source, src: url, duration: d0.duration || d0.cover || 0, name: "" }, o.at || 0);
+          openWatch({ id: d0.job_id, vid: d0.video_id, platform: "local", url: "", source, src: url, file, duration: d0.duration || d0.cover || 0, name: "" }, o.at || 0);
           return;
         }
         btn.textContent = "نطلّع الصوت من المقطع… ⏳";
@@ -510,7 +510,7 @@ window.LocalAudio = (() => {
       if (needLogin(r)) return;
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || "صار شي غلط 😕");
-      openWatch({ id: d.job_id, vid: d.video_id, platform: "local", url: "", source, src: url, duration: ex.duration, name }, o.at || 0);
+      openWatch({ id: d.job_id, vid: d.video_id, platform: "local", url: "", source, src: url, file, duration: ex.duration, name }, o.at || 0);
       if (d.active) {   // نفس المقطع يتترجم الحين: نكمّل رفع القطع اللي ما وصلت بس
         if (d.missing && d.missing.length && d.starts && d.starts.length) {
           const same = d.starts.length === ex.starts.length && d.starts.every((x, i) => Math.abs(x - ex.starts[i]) < 0.05);
@@ -594,6 +594,7 @@ window.LocalAudio = (() => {
     pollJob(); ticker = setInterval(tick, 200); showUI();
   }
   function closeWatch(silent) {
+    try { sendLog("close"); } catch {}
     clearInterval(ticker); clearTimeout(poll); clearInterval(saveT);
     if (job && !silent) savePos();
     try { player?.destroy?.(); } catch {}
@@ -650,33 +651,76 @@ window.LocalAudio = (() => {
   }
   new ResizeObserver(layout).observe($("#box"));
 
-  // سفاري الآيفون أحياناً يوقف الصورة والصوت يكمل (خصوصاً مع مقاطع الجوال الثقيلة).
-  // نراقب آخر صورة انعرضت، ولو الوقت يمشي والصورة واقفة نهز المشغل بقفزة صغيرة لنفس المكان عشان يرجع يعرض
-  const frozen = { last: 0, at: 0, kicks: 0, kickAt: 0 };
+  // سفاري الآيفون أحياناً يوقف المقطع اللي من الجوال (صورة وصوت) وسط التشغيل.
+  // نراقب آخر صورة انعرضت ووقت الفيديو، ولو وقف نعيد فتح نفس الملف من نفس الثانية بهدوء.
+  const frozen = { last: 0, at: 0, kicks: 0, kickAt: 0, wait: 0, lastT: 0, lastTAt: 0, reopenAt: 0, reopens: 0 };
+  const plog = [];
+  function logp(type, extra) {
+    if (!job || job.platform !== "local") return;
+    plog.push({ type, t: Math.round(vid.currentTime * 10) / 10, rs: vid.readyState, ns: vid.networkState, p: vid.paused ? 1 : 0, at: Date.now(), ...(extra || {}) });
+    if (plog.length > 60) plog.shift();
+  }
+  function sendLog(why) {
+    if (!plog.length || !job) return;
+    const f = job.file, body = JSON.stringify({ why, ua: navigator.userAgent.slice(0, 120), dur: vid.duration, w: vid.videoWidth, h: vid.videoHeight,
+      size: f ? f.size : 0, type: f ? f.type : "", reopens: frozen.reopens, kicks: frozen.kicks, ev: plog.splice(0) });
+    fetch("/api/plog", { method: "POST", body, credentials: "same-origin", keepalive: true }).catch(() => {});
+  }
+  setInterval(() => sendLog("tick"), 30000);
+  ["stalled", "waiting", "suspend", "emptied", "abort", "error", "ended", "playing", "pause", "seeked"].forEach((e) =>
+    vid.addEventListener(e, () => { logp(e, e === "error" && vid.error ? { code: vid.error.code, msg: String(vid.error.message || "").slice(0, 80) } : null);
+      if (e === "waiting") frozen.wait = performance.now(); if (e === "playing" || e === "seeked") frozen.wait = 0;
+      if (e === "error") recoverLocal("error"); }));
   function watchFrames() {
     if (!vid.requestVideoFrameCallback || frozen.on) return;
     frozen.on = true;
     const cb = (now, m) => { frozen.last = m.mediaTime; frozen.at = performance.now(); vid.requestVideoFrameCallback(cb); };
     vid.requestVideoFrameCallback(cb);
   }
+  // نعيد فتح نفس الملف (بدون نسخه) ونكمل من نفس الثانية
+  function recoverLocal(why) {
+    if (!job || job.platform !== "local" || !job.file) return;
+    if (performance.now() - frozen.reopenAt < 6000) return;
+    frozen.reopenAt = performance.now(); frozen.reopens++; window.__reopens = frozen.reopens;
+    const t = Math.max(0, (frozen.last && frozen.last < vid.currentTime ? frozen.last : vid.currentTime) - 0.5);
+    logp("recover", { why, to: Math.round(t) });
+    const old = job.src;
+    job.src = URL.createObjectURL(job.file);
+    job.at = t;
+    vid.src = job.src; vid.load();
+    vid.addEventListener("loadedmetadata", () => { try { vid.currentTime = t; } catch {} vid.play().catch(() => {}); }, { once: true });
+    setTimeout(() => { try { URL.revokeObjectURL(old); } catch {} }, 3000);
+    frozen.at = performance.now(); frozen.wait = 0;
+    sendLog("recover");
+  }
   function checkFrozen() {
-    if (!job || job.platform === "youtube" || vid.paused || vid.ended || vid.seeking || vid.readyState < 3) return;
-    let stuck = false;
-    if (vid.requestVideoFrameCallback) stuck = frozen.at && vid.currentTime - frozen.last > 1.5 && performance.now() - frozen.at > 1500;
+    const now = performance.now(), t = vid.currentTime;
+    if (!job || job.platform === "youtube" || vid.paused || vid.ended || vid.seeking || held || document.hidden) { frozen.lastT = t; frozen.lastTAt = now; frozen.at = now; frozen.last = t; return; }
+    // الوقت نفسه واقف وهو مفروض يشتغل (يحمّل للأبد)
+    if (Math.abs(t - frozen.lastT) > 0.05) { frozen.lastT = t; frozen.lastTAt = now; }
+    const timeStuck = frozen.lastTAt && now - frozen.lastTAt > 4000;
+    const waitStuck = frozen.wait && now - frozen.wait > 4000;
+    // الوقت يمشي بس ما فيه صور جديدة
+    let picStuck = false;
+    if (vid.requestVideoFrameCallback) picStuck = frozen.at && t - frozen.last > 2 && now - frozen.at > 2000;
     else if ("webkitDecodedFrameCount" in vid) {
-      const n = vid.webkitDecodedFrameCount, t = vid.currentTime;
-      stuck = frozen.n === n && t - (frozen.t || t) > 1.5; if (frozen.n !== n) { frozen.n = n; frozen.t = t; }
+      const n = vid.webkitDecodedFrameCount;
+      picStuck = frozen.n === n && t - (frozen.t || t) > 2; if (frozen.n !== n) { frozen.n = n; frozen.t = t; }
     }
-    if (!stuck || performance.now() - frozen.kickAt < 2500) return;
-    frozen.kickAt = performance.now(); frozen.kicks++; window.__kicks = frozen.kicks;
-    const t = vid.currentTime;
-    vid.currentTime = t + 0.05;   // قفزة صغيرة تجبر سفاري يعيد تشغيل عرض الصورة
-    if (frozen.kicks % 3 === 0) { vid.pause(); setTimeout(() => vid.play().catch(() => {}), 120); }
+    if (!(timeStuck || waitStuck || picStuck)) return;
+    logp("stuck", { ts: timeStuck ? 1 : 0, ws: waitStuck ? 1 : 0, ps: picStuck ? 1 : 0 });
+    if (job.platform === "local" && job.file) {
+      if (now - frozen.kickAt > 3000 && frozen.kicks % 2 === 0) {   // أول شي قفزة صغيرة، ولو ما نفعت نعيد فتح الملف
+        frozen.kickAt = now; frozen.kicks++; window.__kicks = frozen.kicks;
+        try { vid.currentTime = t + 0.05; } catch {}
+        frozen.lastTAt = now;
+      } else if (now - frozen.kickAt > 2500) { frozen.kicks++; frozen.kickAt = now; recoverLocal(timeStuck ? "time" : waitStuck ? "wait" : "pic"); }
+    } else if (now - frozen.kickAt > 3000) { frozen.kickAt = now; frozen.kicks++; try { vid.currentTime = t + 0.05; } catch {} }
   }
   setInterval(checkFrozen, 1000);
   function nativePlayer() {
     vid.onplay = vid.onpause = syncPlayBtn;
-    frozen.last = 0; frozen.at = 0; frozen.kicks = 0; frozen.n = undefined; watchFrames();
+    frozen.last = 0; frozen.at = 0; frozen.kicks = 0; frozen.n = undefined; frozen.lastT = 0; frozen.lastTAt = 0; frozen.wait = 0; frozen.reopens = 0; watchFrames();
     vid.onloadedmetadata = () => { if (vid.videoWidth) setAspect(vid.videoWidth / vid.videoHeight); if (job?.at) vid.currentTime = job.at; };
     vid.onseeked = () => { frozen.at = performance.now(); frozen.last = vid.currentTime; };
     return {

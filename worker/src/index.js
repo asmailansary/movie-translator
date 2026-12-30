@@ -555,6 +555,11 @@ export default {
       if (path === "/api/me") return json({ ok: true });
       if (path === "/api/jobs" && method === "POST") return createJob(request, env);
       if (path === "/api/uploads" && method === "POST") return createUpload(request, env);
+      if (path === "/api/plog" && method === "POST") {   // سجل خفيف لأحداث المشغل (للتشخيص)
+        const t = (await request.text()).slice(0, 8000);
+        await env.BUCKET.put(`plog/${new Date().toISOString().slice(0, 10)}/${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`, t);
+        return json({ ok: true });
+      }
       m = path.match(/^\/api\/uploads\/([a-f0-9]{12})\/(\d{1,3})$/);
       if (m && method === "PUT") return putUploadPart(request, env, m[1], +m[2]);
       m = path.match(/^\/api\/jobs\/([a-f0-9]{12})(\/srt)?$/);
