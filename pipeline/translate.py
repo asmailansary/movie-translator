@@ -1142,6 +1142,8 @@ def friendly_error(e):
         return "الفيديو خاص أو محذوف 🚫"
     if "geo" in low or "country" in low:
         return "الفيديو مقفول على دول معيّنة 🌍"
+    if "403" in low or "forbidden" in low:
+        return "هالموقع رافض يعطينا الفيديو من سيرفراتنا 🚫 جرّب رابط من موقع ثاني"
     return "صار شي غلط وحنا نجهّز الفيديو 😕 جرّب مرة ثانية"
 
 
