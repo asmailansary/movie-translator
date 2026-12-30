@@ -54,10 +54,19 @@ jobs:
         with:
           deno-version: v2.x
 
-      # ffmpeg جاهز (نسخة ثابتة سريعة بدل apt-get البطيء)
-      - uses: FedericoCarboni/setup-ffmpeg@v3
-        with:
-          ffmpeg-version: release
+      # ffmpeg جاهز: نسخة ثابتة من GitHub (سريعة)، ولو ما ضبطت نثبته من النظام
+      - name: تثبيت ffmpeg
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          if gh release download -R BtbN/FFmpeg-Builds latest --pattern 'ffmpeg-master-latest-linux64-gpl.tar.xz' -O /tmp/ff.tar.xz --clobber; then
+            mkdir -p /tmp/ff && tar xJf /tmp/ff.tar.xz -C /tmp/ff --strip-components=1
+            echo "/tmp/ff/bin" >> "$GITHUB_PATH"
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
 
       - name: تثبيت yt-dlp
         timeout-minutes: 5
@@ -92,6 +101,7 @@ jobs:
           echo "::warning::WARP ما اشتغل: $(tail -3 wp.log | tr '\n' ' ')"
 
       - name: تحميل وتفريغ وترجمة
+        id: main
         # المدخلات تمر كمتغيرات بيئة (مو داخل السكربت) عشان الأمان
         env:
           JOB_ID: ${{ inputs.job_id }}
@@ -105,3 +115,15 @@ jobs:
           MEDIA_URL: ${{ inputs.media_url }}
           SOURCE: ${{ inputs.source }}
         run: python pipeline/translate.py
+
+      # لو صار أي خطأ قبل السكربت، نبلغ الصفحة بدل ما تظل معلقة
+      - name: إبلاغ الصفحة بالخطأ
+        if: failure() && steps.main.outcome != 'failure'
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          CALLBACK: ${{ inputs.callback }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+        run: |
+          curl -s -o /dev/null -m 20 -X POST "$CALLBACK/api/ingest/$JOB_ID" \
+            -H "Content-Type: application/json" -H "X-Ingest-Secret: $INGEST_SECRET" \
+            -d '{"status":"error","error":"صار خطأ وحنا نجهّز 😕 جرّب مرة ثانية"}' || true
