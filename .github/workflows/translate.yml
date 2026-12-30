@@ -18,6 +18,10 @@ on:
         required: false
         default: ""
         type: string
+      source:
+        required: false
+        default: auto
+        type: string
 
 permissions:
   contents: read
@@ -99,4 +103,5 @@ jobs:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           MEDIA_URL: ${{ inputs.media_url }}
+          SOURCE: ${{ inputs.source }}
         run: python pipeline/translate.py

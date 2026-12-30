@@ -135,12 +135,14 @@ async function parseMedia(raw) {
 const VID = "(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20})";
 const VID_RE = new RegExp(`^${VID}$`);
 const jobKey = (id) => `jobs/${id}.json`;
-const subsKey = (vid) => `subs/v2/${vid}__auto__najdi.json`;
-const activeKey = (vid) => `active/${vid}__auto__najdi`;
+const LANGS = ["auto", "en", "de", "fr", "es", "it", "tr", "ko", "ja", "hi"];
+const subsKey = (vid, src = "auto") => `subs/v2/${vid}__${src}__najdi.json`;
+const activeKey = (vid, src = "auto") => `active/${vid}__${src}__najdi`;
 const FAVS = "owner/favorites.json";
 
-async function findSubs(env, vid) {
-  if (await env.BUCKET.head(subsKey(vid))) return subsKey(vid);
+async function findSubs(env, vid, src) {
+  if (await env.BUCKET.head(subsKey(vid, src))) return subsKey(vid, src);
+  if (src !== "auto") return null;   // لغة محددة: ما نستخدم ترجمة «تلقائي» القديمة
   const list = await env.BUCKET.list({ prefix: `subs/v2/${vid}__`, limit: 30 });
   return (list.objects || []).map((o) => o.key).find((k) => k.endsWith("__najdi.json")) || null;
 }
@@ -161,7 +163,8 @@ async function dispatch(env, job, origin) {
     headers: { authorization: `Bearer ${env.GH_TOKEN}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28",
       "user-agent": "fahhimni-worker", "content-type": "application/json" },
     body: JSON.stringify({ ref: env.GH_BRANCH || "main", inputs: {
-      job_id: job.id, video_id: job.video_id, callback: origin, media_url: job.platform === "web" ? job.media_url : "" } }),
+      job_id: job.id, video_id: job.video_id, callback: origin, source: job.source || "auto",
+      media_url: job.platform === "web" ? job.media_url : "" } }),
   });
   if (r.status !== 204) {
     console.log("dispatch failed", r.status, (await r.text()).slice(0, 200));
@@ -178,10 +181,11 @@ async function createJob(request, env) {
   const media = await parseMedia(b.url);
   if (!media) return json({ error: "هذا مو رابط فيديو 🤔 انسخ رابط صفحة الفيديو والصقه" }, 400);
   const { vid } = media;
-  const meta = { video_id: vid, platform: media.platform, media_url: media.url };
+  const src = LANGS.includes(b.source) ? b.source : "auto";
+  const meta = { video_id: vid, source: src, platform: media.platform, media_url: media.url };
 
   // مترجم من قبل؟ (ولغير يوتيوب لازم الفيديو نفسه موجود)
-  const have = await findSubs(env, vid);
+  const have = await findSubs(env, vid, src);
   const mediaOk = media.platform === "youtube" || (await env.BUCKET.head(`hls/${vid}/index.m3u8`));
   if (have && mediaOk) {
     const id = newId();
@@ -190,7 +194,7 @@ async function createJob(request, env) {
     return json({ job_id: id, video_id: vid, platform: media.platform });
   }
   // نفس الفيديو يتجهز الحين؟
-  const activeObj = await env.BUCKET.get(activeKey(vid));
+  const activeObj = await env.BUCKET.get(activeKey(vid, src));
   if (activeObj) {
     const existing = await getJSON(env, jobKey(await activeObj.text()));
     if (existing && ["queued", "running"].includes(checkTimeouts(existing).status))
@@ -208,7 +212,7 @@ async function createJob(request, env) {
   await putJSON(env, jobKey(id), job);
   const err = await dispatch(env, job, new URL(request.url).origin);
   if (err) { job.status = "error"; job.error = err; await putJSON(env, jobKey(id), job); return json({ error: err }, 502); }
-  await env.BUCKET.put(activeKey(vid), id);
+  await env.BUCKET.put(activeKey(vid, src), id);
   return json({ job_id: id, video_id: vid, platform: media.platform });
 }
 
@@ -256,9 +260,9 @@ async function ingest(request, env, id, ctx) {
     await putJSON(env, `hlsmeta/${job.video_id}.json`, { bytes: +p.media_bytes || 0, created: Date.now() });
     ctx.waitUntil(cleanupMedia(env, job.video_id).catch((e) => console.log("cleanup", e)));
   }
-  if (job.status === "done" || job.status === "error") await env.BUCKET.delete(activeKey(job.video_id));
+  if (job.status === "done" || job.status === "error") await env.BUCKET.delete(activeKey(job.video_id, job.source));
   if (job.status === "done")
-    await env.BUCKET.put(subsKey(job.video_id), JSON.stringify({ video_id: job.video_id, title: job.title, duration: job.duration,
+    await env.BUCKET.put(subsKey(job.video_id, job.source), JSON.stringify({ video_id: job.video_id, title: job.title, duration: job.duration,
       aspect: job.aspect || 0, platform: job.platform, media_url: job.media_url, segments: job.segments }),
       { httpMetadata: { contentType: "application/json" }, customMetadata: { title: (job.title || "").slice(0, 200) } });
   return json({ ok: true });
@@ -347,6 +351,7 @@ async function favorites(request, env, key) {
     const num = (x, d) => (Number.isFinite(+x) && +x >= 0 ? Math.min(+x, 86400) : d);
     const url = /^https?:\/\//.test(String(b.url || "")) ? String(b.url).slice(0, 1000) : old?.url || "";
     favs[vid] = { key: vid, video_id: vid, platform: vid.startsWith("wb_") ? "web" : "youtube", url,
+      source: LANGS.includes(b.source) ? b.source : old?.source || "auto",
       title: String(b.title ?? old?.title ?? "").slice(0, 200), position: num(b.position, old?.position || 0),
       duration: num(b.duration, old?.duration || 0), added: old?.added || Date.now(), updated: Date.now() };
     if (Object.keys(favs).length > 500) return json({ error: "وصلت الحد (500 فيديو محفوظ)" }, 400);

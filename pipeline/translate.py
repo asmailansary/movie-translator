@@ -38,6 +38,15 @@ VIDEO_ID = os.environ.get("VIDEO_ID", "").strip()
 CALLBACK = os.environ.get("CALLBACK", "").strip().rstrip("/")
 INGEST_SECRET = os.environ.get("INGEST_SECRET", "").strip()
 MEDIA_URL = os.environ.get("MEDIA_URL", "").strip()   # رابط أي موقع غير يوتيوب
+SOURCE = os.environ.get("SOURCE", "auto").strip() or "auto"   # لغة الفيديو (تلقائي أو محددة)
+LANGS = {"auto": None, "en": "en", "de": "de", "fr": "fr", "es": "es", "it": "it", "tr": "tr", "ko": "ko", "ja": "ja", "hi": "hi"}
+LANG_NAMES = {"en": "الإنجليزية", "de": "الألمانية", "fr": "الفرنسية", "es": "الإسبانية", "it": "الإيطالية", "tr": "التركية",
+              "ko": "الكورية", "ja": "اليابانية", "hi": "الهندية"}
+
+# جمل يخترعها Whisper على الصمت والموسيقى (ما أحد قالها)
+HALLUCINATIONS = re.compile(r"^(thanks? (you )?for watching|thank you\.?|please subscribe|subscribe to (my|the|our) channel|like and subscribe|"
+                            r"see you (in the )?next (time|video)|bye\.?|you|\.+|♪+|music|\[music\]|\(music\)|subtitles? by.*|"
+                            r"amara\.org.*|transcri(bed|ption) by.*|untertitel.*|sous-titr.*|merci d.avoir regard.*|vielen dank fürs zuschauen.*)$", re.I)
 
 UA = "fahhimni/2.0 (+https://github.com/asmailansary/movie-translator)"
 
@@ -394,6 +403,8 @@ def _whisper_call(path: Path, model):
     boundary = "----mt" + uuid.uuid4().hex
     fields = [("model", model), ("response_format", "verbose_json"), ("temperature", "0"),
               ("timestamp_granularities[]", "segment"), ("timestamp_granularities[]", "word")]
+    if LANGS.get(SOURCE):
+        fields.append(("language", LANGS[SOURCE]))
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
                  f"Content-Type: audio/mpeg\r\n\r\n".encode() + path.read_bytes() + b"\r\n")
@@ -416,7 +427,10 @@ def build_lines(segments, words):
     lines, wi = [], 0
     for seg in segments:
         text = (seg.get("text") or "").strip()
-        if not text or (seg.get("no_speech_prob") or 0) > 0.85:
+        nsp, alp, cr = float(seg.get("no_speech_prob") or 0), float(seg.get("avg_logprob") or 0), float(seg.get("compression_ratio") or 0)
+        junk = (nsp > 0.85 or (nsp > 0.5 and alp < -0.7) or alp < -1.25 or cr > 2.6
+                or HALLUCINATIONS.match(re.sub(r"[\s!.,…]+$", "", text).strip()))
+        if not text or junk:   # صمت أو موسيقى أو كلام مخترع: ما نعرضه
             while wi < len(words) and (words[wi]["s"] + words[wi]["e"]) / 2 <= float(seg["end"]):
                 wi += 1
             continue
@@ -462,7 +476,7 @@ def build_system_prompt(title):
         "أنت مترجم ترجمة أفلام (Subtitles) محترف، وابن نجد نفسه، تترجم من أي لغة للهجة النجدية.",
         "المطلوب: اللهجة النجدية ١٠٠٪، كأن اللي يتكلم واحد من أهل الرياض.",
         f"مين يتكلم: {d['who']}",
-        "هذا حوار فيديو (فلم أو مسلسل أو مقطع).",
+        "هذا حوار فيديو (فلم أو مسلسل أو مقطع)." + (f" لغة الكلام الأصلية: {LANG_NAMES[SOURCE]}." if SOURCE in LANG_NAMES else ""),
         f"العنوان: {title or 'غير معروف'}",
         "", "قاموس اللهجة:", *[f"- بدل «{a}» قل: {b}" for a, b in d["words"]],
         "", "قواعد اللهجة:", *["- " + g for g in d["grammar"]],
@@ -475,6 +489,8 @@ def build_system_prompt(title):
     lines += ["", "أمثلة (إنجليزي ← الترجمة الصحيحة):", *[f"- {en} ← {ar}" for en, ar in d["examples"]]]
     lines += ["", "الدقة والأمانة (أهم شي):",
               "- ترجمة دقيقة جداً: كل معلومة وكل تفصيل في الجملة الأصلية لازم يوصل، بدون حذف وبدون إضافة من عندك.",
+              "- ممنوع تخترع أو تخمّن: ترجم بس اللي مكتوب في الجملة. لا تكمّل جملة ناقصة من عندك، ولا تضيف شرح أو كلام ما انقال.",
+              "- إذا الجملة الأصلية مقطوعة أو غير مفهومة أو شكلها غلط تفريغ (كلام ما له علاقة بالسياق مثل «شكراً للمشاهدة» وسط فلم)، رجّع لها نص فاضي \"\".",
               "- ترجم المعنى والإحساس بالضبط مثل ما يقصده المتكلم، مو كلمة بكلمة.",
               "- كل جملة لازم تنترجم مهما كان محتواها: الشتائم والكلام البذيء والجنسي والعنيف ترجمها بنفس قوتها بأقرب مقابل نجدي يقوله الشباب فعلاً.",
               "- لا تخفف ولا تلطّف ولا تحذف ولا تحط نجوم أو نقاط بدل الكلمات، ولا تكتب ملاحظة أو اعتذار. هذي ترجمة أفلام للكبار والأمانة مطلوبة.",
@@ -667,6 +683,8 @@ def translate_batch(segs, system, context, after):
 def validate_inputs():
     if not re.fullmatch(r"[a-f0-9]{12}", JOB_ID):
         sys.exit("JOB_ID غير صالح")
+    if SOURCE not in LANGS:
+        sys.exit("SOURCE غير صالح")
     if not re.fullmatch(r"(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20}|up_[A-Za-z0-9]{20})", VIDEO_ID):
         sys.exit("VIDEO_ID غير صالح")
     if MEDIA_URL and not re.match(r"^https?://", MEDIA_URL):

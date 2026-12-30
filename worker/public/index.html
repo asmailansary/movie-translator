@@ -68,7 +68,8 @@ h2{font-size:17px;margin:26px 2px 12px;display:flex;align-items:center;gap:6px}
 .box iframe{position:absolute;border:0;pointer-events:none}
 .tap{position:absolute;inset:0;z-index:2}
 .subs{position:absolute;left:4%;right:4%;bottom:7%;z-index:3;text-align:center;pointer-events:none}
-.subs span{display:inline;font-size:var(--sub);font-weight:700;line-height:1.55;color:#fff;background:#000b;padding:2px 10px;border-radius:8px;
+.subs{bottom:var(--subpos,7%)}
+.subs span{display:inline;font-size:var(--sub);font-weight:700;line-height:1.55;color:#fff;background:var(--subbg,#000b);padding:2px 10px;border-radius:8px;
   box-decoration-break:clone;-webkit-box-decoration-break:clone;text-shadow:0 1px 2px #000}
 .hold{position:absolute;inset:0;z-index:4;display:grid;place-items:center;background:#000a;color:#fff;font-size:15px;text-align:center;padding:20px;line-height:1.8}
 .ctl{position:absolute;left:0;right:0;bottom:0;z-index:5;padding:28px 14px max(14px,env(safe-area-inset-bottom));background:linear-gradient(transparent,#000c);transition:opacity .25s}
@@ -83,8 +84,17 @@ h2{font-size:17px;margin:26px 2px 12px;display:flex;align-items:center;gap:6px}
 .status.err{color:var(--danger)}
 .flash{position:absolute;top:50%;z-index:6;transform:translateY(-50%);background:#0008;color:#fff;border-radius:40px;padding:10px 16px;font-size:15px;pointer-events:none;animation:fl .6s forwards}
 @keyframes fl{0%{opacity:1}100%{opacity:0}}
+select.lang{width:100%;margin-top:10px;background:var(--surface2);border:1px solid var(--line);border-radius:14px;padding:12px;font-size:15px;color:var(--text);-webkit-appearance:none;appearance:none}
+.sheet{position:absolute;inset:0;z-index:8;background:#0008;display:flex;align-items:flex-end}
+.sheet .pn{width:100%;background:var(--surface);border-radius:18px 18px 0 0;padding:16px 16px max(18px,env(safe-area-inset-bottom));color:var(--text)}
+.sheet h3{margin:0 0 12px;font-size:16px}
+.opt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-top:1px solid var(--line);font-size:14px}
+.seg2{display:flex;gap:6px;direction:rtl}
+.seg2 button{border:1px solid var(--line);background:var(--surface2);border-radius:10px;padding:8px 11px;font-size:13px;min-width:40px}
+.seg2 button.on{background:var(--accent);color:var(--ink);border-color:var(--accent);font-weight:700}
+.seg2 b{min-width:44px;text-align:center;font-weight:500;align-self:center}
 body.cinema .top,body.cinema .status{display:none}
-@media (orientation:landscape){#watch .top,#watch .status{display:none}.subs{bottom:9%}}
+@media (orientation:landscape){#watch .top,#watch .status{display:none}}
 </style>
 </head>
 <body>
@@ -104,6 +114,12 @@ body.cinema .top,body.cinema .status{display:none}
   <p class="tag">الصق رابط أي فيديو من أي موقع، ويترجم لك نجدي</p>
   <form id="form" class="card" autocomplete="off">
     <input class="url" id="url" type="url" inputmode="url" placeholder="https://…">
+    <select class="lang" id="lang" aria-label="لغة الفيديو">
+      <option value="auto">🌐 لغة الفيديو: تلقائي</option>
+      <option value="en">🇬🇧 الإنجليزية</option><option value="de">🇩🇪 الألمانية</option><option value="fr">🇫🇷 الفرنسية</option>
+      <option value="es">🇪🇸 الإسبانية</option><option value="it">🇮🇹 الإيطالية</option><option value="tr">🇹🇷 التركية</option>
+      <option value="ko">🇰🇷 الكورية</option><option value="ja">🇯🇵 اليابانية</option><option value="hi">🇮🇳 الهندية</option>
+    </select>
     <div class="row">
       <button class="paste" type="button" id="pasteBtn">لصق</button>
       <button class="go" type="submit" id="goBtn">ترجم وشغّل 🎬</button>
@@ -130,13 +146,22 @@ body.cinema .top,body.cinema .status{display:none}
       <div class="tap" id="tap"></div>
       <div class="subs" id="subs"></div>
       <div class="hold hidden" id="hold"></div>
+      <div class="sheet hidden" id="sheet">
+        <div class="pn">
+          <h3>إعدادات الترجمة</h3>
+          <div class="opt"><span>حجم الخط</span><div class="seg2"><button data-a="size" data-v="-2">A-</button><b id="vSize"></b><button data-a="size" data-v="2">A+</button></div></div>
+          <div class="opt"><span>خلفية النص</span><div class="seg2" id="bgSeg"><button data-a="bg" data-v="0">بدون</button><button data-a="bg" data-v="1">خفيفة</button><button data-a="bg" data-v="2">غامقة</button></div></div>
+          <div class="opt"><span>مكان النص</span><div class="seg2" id="posSeg"><button data-a="pos" data-v="0">تحت</button><button data-a="pos" data-v="1">أعلى شوي</button><button data-a="pos" data-v="2">فوق</button></div></div>
+          <div class="opt"><span>توقيت الترجمة</span><div class="seg2"><button data-a="delay" data-v="-0.5">أبكر</button><b id="vDelay"></b><button data-a="delay" data-v="0.5">أبطأ</button></div></div>
+          <div class="opt"><span>الكلام الأصلي تحت الترجمة</span><div class="seg2" id="srcSeg"><button data-a="src" data-v="0">لا</button><button data-a="src" data-v="1">إيه</button></div></div>
+        </div>
+      </div>
       <div class="ctl" id="ctl">
         <input class="seek" id="seek" type="range" min="0" max="1000" value="0">
         <div class="cbar">
           <button class="cb" id="playBtn">▶︎</button>
           <span class="tm" id="tm">0:00 / 0:00</span>
-          <button class="cb" id="minusBtn">A-</button>
-          <button class="cb" id="plusBtn">A+</button>
+          <button class="cb" id="setBtn" aria-label="إعدادات الترجمة">⚙️</button>
           <button class="cb" id="cineBtn">⛶</button>
         </div>
       </div>
@@ -157,8 +182,21 @@ body.cinema .top,body.cinema .status{display:none}
   // الخدمة القديمة (الإشعارات) نشيلها
   navigator.serviceWorker?.getRegistrations?.().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
 
-  let subSize = store.get("sub", 20);
-  document.documentElement.style.setProperty("--sub", subSize + "px");
+  // إعدادات شكل الترجمة (تنحفظ في الجهاز)
+  const SET = Object.assign({ size: 20, bg: 2, pos: 0, delay: 0, src: 0 }, store.get("subset", {}));
+  function applySet() {
+    const r = document.documentElement.style;
+    r.setProperty("--sub", SET.size + "px");
+    r.setProperty("--subbg", ["transparent", "#0007", "#000c"][SET.bg]);
+    r.setProperty("--subpos", ["7%", "16%", "70%"][SET.pos]);
+    document.querySelectorAll("#bgSeg button").forEach((b) => b.classList.toggle("on", +b.dataset.v === SET.bg));
+    document.querySelectorAll("#posSeg button").forEach((b) => b.classList.toggle("on", +b.dataset.v === SET.pos));
+    document.querySelectorAll("#srcSeg button").forEach((b) => b.classList.toggle("on", +b.dataset.v === SET.src));
+    $("#vSize").textContent = SET.size; $("#vDelay").textContent = (SET.delay > 0 ? "+" : "") + SET.delay + "ث";
+    store.set("subset", SET); lastIdx = -2;
+  }
+  $("#lang").value = store.get("lang", "auto");
+  $("#lang").onchange = () => store.set("lang", $("#lang").value);
 
   // ───── الدخول
   async function boot() {
@@ -198,7 +236,7 @@ body.cinema .top,body.cinema .status{display:none}
       const p = el.querySelector(".pic"); const im = new Image(); im.onload = () => { p.style.backgroundImage = `url("${pic}")`; p.querySelector(".em").remove(); }; im.src = pic;
       el.querySelector(".t").textContent = f.title || f.url;
       el.querySelector(".bar i").style.width = (f.duration ? Math.min(100, (f.position / f.duration) * 100) : 0) + "%";
-      el.querySelector(".open").onclick = () => start(f.url, f.position || 0);
+      el.querySelector(".open").onclick = () => start(f.url, f.position || 0, f.source || "auto");
       el.querySelector(".x").onclick = async () => {
         if (!confirm("تشيله من المحفوظة؟")) return;
         await api("/api/favorites/" + f.video_id, { method: "DELETE" }); loadFavs();
@@ -208,19 +246,19 @@ body.cinema .top,body.cinema .status{display:none}
   }
   $("#pasteBtn").onclick = async () => { try { $("#url").value = (await navigator.clipboard.readText()).trim(); } catch { $("#url").focus(); } };
   $("#form").onsubmit = (e) => { e.preventDefault(); const u = $("#url").value.trim(); if (u) start(u, 0); };
-  $("#lastBtn").onclick = () => { const l = store.get("last", null); if (l) start(l.url, l.position || 0); };
+  $("#lastBtn").onclick = () => { const l = store.get("last", null); if (l) start(l.url, l.position || 0, l.source || "auto"); };
   function showErr(m) { $("#formErr").textContent = m || ""; $("#formErr").classList.toggle("hidden", !m); }
 
-  async function start(url, at) {
+  async function start(url, at, source = $("#lang").value) {
     showErr("");
     const btn = $("#goBtn"); btn.disabled = true; btn.textContent = "لحظة… ⏳";
     try {
-      const r = await api("/api/jobs", { method: "POST", body: JSON.stringify({ url }) });
+      const r = await api("/api/jobs", { method: "POST", body: JSON.stringify({ url, source }) });
       if (needLogin(r)) return;
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || "صار شي غلط 😕");
       $("#url").value = "";
-      openWatch({ id: d.job_id, vid: d.video_id, platform: d.platform, url }, at);
+      openWatch({ id: d.job_id, vid: d.video_id, platform: d.platform, url, source }, at);
     } catch (e) { showErr(e.message); }
     finally { btn.disabled = false; btn.textContent = "ترجم وشغّل 🎬"; }
   }
@@ -243,7 +281,7 @@ body.cinema .top,body.cinema .status{display:none}
     setAspect(16 / 9);
     if (job.platform === "youtube") { vid.classList.add("hidden"); $("#yt").classList.remove("hidden"); loadYT(); }
     else { $("#yt").classList.add("hidden"); vid.classList.remove("hidden"); player = nativePlayer(); }
-    store.set("last", { url: job.url, title: "", position: job.at, vid: job.vid });
+    store.set("last", { url: job.url, title: "", position: job.at, vid: job.vid, source: job.source });
     pollJob(); ticker = setInterval(tick, 200); showUI();
   }
   function closeWatch(silent) {
@@ -328,8 +366,14 @@ body.cinema .top,body.cinema .status{display:none}
   function tick() {
     if (!player || !job) return;
     const t = player.time(), D = player.dur() || duration;
-    const i = curSeg(t);
-    if (i !== lastIdx) { lastIdx = i; const s = $("#subs"); s.innerHTML = ""; if (i >= 0 && segs[i].ar) { const sp = document.createElement("span"); sp.textContent = segs[i].ar; s.append(sp); } }
+    const i = curSeg(t - SET.delay);
+    if (i !== lastIdx) {
+      lastIdx = i; const s = $("#subs"); s.innerHTML = "";
+      if (i >= 0 && segs[i].ar) {
+        const sp = document.createElement("span"); sp.textContent = segs[i].ar; s.append(sp);
+        if (SET.src && segs[i].src) { const o = document.createElement("span"); o.textContent = segs[i].src; o.dir = "auto"; o.style.cssText = "font-size:.7em;font-weight:500;opacity:.9"; s.append(document.createElement("br"), o); }
+      }
+    }
     if (!dragging) { $("#seek").value = D ? Math.round((t / D) * 1000) : 0; }
     $("#tm").textContent = `${fmt(t)} / ${fmt(D)}`;
     // الجزء اللي للحين ما انترجم: نوقف لين يجهز
@@ -349,9 +393,18 @@ body.cinema .top,body.cinema .status{display:none}
   $("#seek").oninput = () => { dragging = true; const D = player?.dur() || duration; $("#tm").textContent = `${fmt(($("#seek").value / 1000) * D)} / ${fmt(D)}`; };
   $("#seek").onchange = () => { dragging = false; const D = player?.dur() || duration; player?.seek(($("#seek").value / 1000) * D); lastIdx = -2; };
   $("#playBtn").onclick = () => { if (!player) return; player.playing() ? player.pause() : player.play(); setTimeout(syncPlayBtn, 150); showUI(); };
-  const setSub = (n) => { subSize = Math.max(12, Math.min(40, n)); store.set("sub", subSize); document.documentElement.style.setProperty("--sub", subSize + "px"); };
-  $("#minusBtn").onclick = () => setSub(subSize - 2);
-  $("#plusBtn").onclick = () => setSub(subSize + 2);
+  $("#setBtn").onclick = (e) => { e.stopPropagation(); $("#sheet").classList.remove("hidden"); };
+  $("#sheet").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) { if (e.target.id === "sheet") $("#sheet").classList.add("hidden"); return; }
+    const v = +b.dataset.v;
+    if (b.dataset.a === "size") SET.size = Math.max(12, Math.min(40, SET.size + v));
+    if (b.dataset.a === "delay") SET.delay = Math.round(Math.max(-5, Math.min(5, SET.delay + v)) * 10) / 10;
+    if (b.dataset.a === "bg") SET.bg = v;
+    if (b.dataset.a === "pos") SET.pos = v;
+    if (b.dataset.a === "src") SET.src = v;
+    applySet();
+  });
   $("#cineBtn").onclick = () => { document.body.classList.toggle("cinema"); setTimeout(layout, 50); };
   function showUI() { $("#ctl").classList.remove("off"); clearTimeout(hideT); hideT = setTimeout(() => { if (player?.playing()) $("#ctl").classList.add("off"); }, 3500); }
   let lastTap = 0, tapT = 0;
@@ -375,7 +428,7 @@ body.cinema .top,body.cinema .status{display:none}
     if (!job) return;
     if (isFav()) { await api("/api/favorites/" + job.vid, { method: "DELETE" }); favs = favs.filter((f) => f.video_id !== job.vid); }
     else {
-      const body = { video_id: job.vid, url: job.url, title: title || job.url, position: player?.time() || 0, duration: player?.dur() || duration };
+      const body = { video_id: job.vid, url: job.url, source: job.source, title: title || job.url, position: player?.time() || 0, duration: player?.dur() || duration };
       const r = await api("/api/favorites", { method: "POST", body: JSON.stringify(body) });
       if (r.ok) favs.push({ ...body, platform: job.platform });
     }
@@ -384,12 +437,13 @@ body.cinema .top,body.cinema .status{display:none}
   function savePos() {
     if (!job || !player) return;
     const position = player.time(), d = player.dur() || duration;
-    store.set("last", { url: job.url, title: title || job.url, position, vid: job.vid });
+    store.set("last", { url: job.url, title: title || job.url, position, vid: job.vid, source: job.source });
     if (isFav()) api("/api/favorites", { method: "POST", body: JSON.stringify({ video_id: job.vid, position, duration: d, position_only: true }) }).catch(() => {});
   }
   setInterval(() => { if (player?.playing()) savePos(); }, 15000);
   document.addEventListener("visibilitychange", () => { if (document.hidden) savePos(); });
 
+  applySet();
   boot();
 })();
 </script>
