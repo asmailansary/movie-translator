@@ -588,7 +588,8 @@ window.LocalAudio = (() => {
     setAspect(16 / 9);
     if (job.platform === "youtube") { vid.classList.add("hidden"); $("#yt").classList.remove("hidden"); loadYT(); }
     else { $("#yt").classList.add("hidden"); vid.classList.remove("hidden"); player = nativePlayer(); }
-    if (job.platform === "local") { mediaReady = true; duration = job.duration || 0; vid.src = job.src; vid.load(); }
+    if (job.platform === "local") { mediaReady = true; duration = job.duration || 0; vid.preload = "metadata"; vid.src = job.src; vid.load(); }
+    else vid.preload = "auto";
     store.set("last", { url: job.url, title: job.name || "", position: job.at, vid: job.vid, source: job.source, platform: job.platform, duration: job.duration || 0 });
     pollJob(); ticker = setInterval(tick, 200); showUI();
   }
@@ -649,9 +650,35 @@ window.LocalAudio = (() => {
   }
   new ResizeObserver(layout).observe($("#box"));
 
+  // سفاري الآيفون أحياناً يوقف الصورة والصوت يكمل (خصوصاً مع مقاطع الجوال الثقيلة).
+  // نراقب آخر صورة انعرضت، ولو الوقت يمشي والصورة واقفة نهز المشغل بقفزة صغيرة لنفس المكان عشان يرجع يعرض
+  const frozen = { last: 0, at: 0, kicks: 0, kickAt: 0 };
+  function watchFrames() {
+    if (!vid.requestVideoFrameCallback || frozen.on) return;
+    frozen.on = true;
+    const cb = (now, m) => { frozen.last = m.mediaTime; frozen.at = performance.now(); vid.requestVideoFrameCallback(cb); };
+    vid.requestVideoFrameCallback(cb);
+  }
+  function checkFrozen() {
+    if (!job || job.platform === "youtube" || vid.paused || vid.ended || vid.seeking || vid.readyState < 3) return;
+    let stuck = false;
+    if (vid.requestVideoFrameCallback) stuck = frozen.at && vid.currentTime - frozen.last > 1.5 && performance.now() - frozen.at > 1500;
+    else if ("webkitDecodedFrameCount" in vid) {
+      const n = vid.webkitDecodedFrameCount, t = vid.currentTime;
+      stuck = frozen.n === n && t - (frozen.t || t) > 1.5; if (frozen.n !== n) { frozen.n = n; frozen.t = t; }
+    }
+    if (!stuck || performance.now() - frozen.kickAt < 2500) return;
+    frozen.kickAt = performance.now(); frozen.kicks++; window.__kicks = frozen.kicks;
+    const t = vid.currentTime;
+    vid.currentTime = t + 0.05;   // قفزة صغيرة تجبر سفاري يعيد تشغيل عرض الصورة
+    if (frozen.kicks % 3 === 0) { vid.pause(); setTimeout(() => vid.play().catch(() => {}), 120); }
+  }
+  setInterval(checkFrozen, 1000);
   function nativePlayer() {
     vid.onplay = vid.onpause = syncPlayBtn;
+    frozen.last = 0; frozen.at = 0; frozen.kicks = 0; frozen.n = undefined; watchFrames();
     vid.onloadedmetadata = () => { if (vid.videoWidth) setAspect(vid.videoWidth / vid.videoHeight); if (job?.at) vid.currentTime = job.at; };
+    vid.onseeked = () => { frozen.at = performance.now(); frozen.last = vid.currentTime; };
     return {
       setSrc: (src) => {
         if (vid.canPlayType("application/vnd.apple.mpegurl")) { vid.src = src; vid.load(); }
