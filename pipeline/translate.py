@@ -42,6 +42,21 @@ SOURCE = os.environ.get("SOURCE", "auto").strip() or "auto"   # لغة الفي�
 LANGS = {"auto": None, "en": "en", "de": "de", "fr": "fr", "es": "es", "it": "it", "tr": "tr", "ko": "ko", "ja": "ja", "hi": "hi"}
 LANG_NAMES = {"en": "الإنجليزية", "de": "الألمانية", "fr": "الفرنسية", "es": "الإسبانية", "it": "الإيطالية", "tr": "التركية",
               "ko": "الكورية", "ja": "اليابانية", "hi": "الهندية"}
+# لغة الفيديو تتثبت مرة وحدة: Whisper لو تُرك يخمّن كل قطعة ممكن يغلط ويطلع الكلام بلغة ثانية (ترجمة فوق ترجمة)
+_lang = {"code": LANGS.get(SOURCE), "how": "اختيارك" if LANGS.get(SOURCE) else ""}
+WHISPER_NAMES = {"english": "en", "german": "de", "french": "fr", "spanish": "es", "italian": "it", "turkish": "tr",
+                 "korean": "ko", "japanese": "ja", "hindi": "hi", "portuguese": "pt", "russian": "ru", "arabic": "ar",
+                 "dutch": "nl", "chinese": "zh", "persian": "fa", "urdu": "ur", "indonesian": "id", "polish": "pl",
+                 "swedish": "sv", "greek": "el", "hebrew": "he", "thai": "th", "vietnamese": "vi", "ukrainian": "uk"}
+
+
+def pin_language(code, how):
+    code = (code or "").strip().lower()
+    code = WHISPER_NAMES.get(code, code.split("-")[0].split("_")[0])
+    if _lang["code"] or not re.fullmatch(r"[a-z]{2}", code):
+        return
+    _lang.update(code=code, how=how)
+    print(f"✓ لغة الفيديو: {code} ({how})")
 
 # جمل يخترعها Whisper على الصمت والموسيقى (ما أحد قالها)
 HALLUCINATIONS = re.compile(r"^(thanks? (you )?for watching|thank you\.?|please subscribe|subscribe to (my|the|our) channel|like and subscribe|"
@@ -476,7 +491,11 @@ def transcribe_chunk(path: Path, offset: float):
         waits = []
         for model in models:
             try:
-                data = _whisper_call(path, model)
+                if not _lang["code"] and offset > 1:   # أول قطعة نخليها سريعة
+                    detect_language(path, model)
+                data = _whisper_call(path, model, _lang["code"])
+                if not _lang["code"] and len((data.get("text") or "").split()) >= 25:
+                    pin_language(data.get("language"), "من الكلام")
                 return [{"start": round(offset + l["start"], 2), "end": round(offset + l["end"], 2), "src": l["src"]}
                         for l in build_lines(data.get("segments") or [], data.get("words") or [])]
             except RateLimited as e:
@@ -495,12 +514,28 @@ def transcribe_chunk(path: Path, offset: float):
             time.sleep(w)
 
 
-def _whisper_call(path: Path, model):
+def detect_language(path: Path, model):
+    """عيّنة دقيقة من نص القطعة (فيها كلام غالباً) نعرف منها لغة الفيديو."""
+    total = duration_of(path)
+    if total < 90:
+        return
+    sample = path.with_name(path.stem + "_lang.mp3")
+    if not to_audio(path, sample, start=max(0.0, total / 2 - 30), length=60):
+        return
+    try:
+        data = _whisper_call(sample, model)
+        if len((data.get("text") or "").split()) >= 15:
+            pin_language(data.get("language"), "من عيّنة")
+    finally:
+        sample.unlink(missing_ok=True)
+
+
+def _whisper_call(path: Path, model, language=None):
     boundary = "----mt" + uuid.uuid4().hex
     fields = [("model", model), ("response_format", "verbose_json"), ("temperature", "0"),
               ("timestamp_granularities[]", "segment"), ("timestamp_granularities[]", "word")]
-    if LANGS.get(SOURCE):
-        fields.append(("language", LANGS[SOURCE]))
+    if language:
+        fields.append(("language", language))
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
                  f"Content-Type: audio/mpeg\r\n\r\n".encode() + path.read_bytes() + b"\r\n")
@@ -822,6 +857,7 @@ def run():
         try:
             _, info0 = ydl_download(url, workdir / "q", "probe", audio_fmt, download=False)
             st.setdefault("info", info0)
+            pin_language(info0.get("language"), "من بيانات الفيديو")
             st["quick"] = stream_first_chunk(info0, workdir / "q")
         except Exception as e:  # noqa: BLE001
             print("::warning::البداية السريعة ما ضبطت:", str(e)[:200])
@@ -830,6 +866,7 @@ def run():
         try:
             st["audio"], info = ydl_download(url, workdir / "a", "audio", audio_fmt)
             st["info"] = info
+            pin_language(info.get("language"), "من بيانات الفيديو")
         except Exception as e:  # noqa: BLE001
             st["aerr"] = e
         audio_ready.set()
