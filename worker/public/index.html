@@ -94,7 +94,11 @@ h2{font-size:17px;margin:26px 2px 12px;display:flex;align-items:center;gap:6px}
 select.lang{width:100%;margin-top:10px;background:var(--surface2);border:1px solid var(--line);border-radius:14px;padding:12px;font-size:15px;color:var(--text);-webkit-appearance:none;appearance:none}
 .sheet{position:absolute;inset:0;z-index:8;background:#0008;display:flex;align-items:flex-end}
 .sheet .pn{width:100%;background:var(--surface);border-radius:18px 18px 0 0;padding:16px 16px max(18px,env(safe-area-inset-bottom));color:var(--text)}
-.sheet h3{margin:0 0 12px;font-size:16px}
+.sheet h3{margin:0;font-size:16px}
+.sheet .pn{max-height:100%;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.sheet .ph{display:flex;align-items:center;justify-content:space-between;margin:0 0 12px}
+.sheet .px{width:44px;height:44px;border-radius:50%;border:0;background:#ffffff1a;color:var(--text);font-size:18px;cursor:pointer;touch-action:manipulation}
+.sheet .done{display:block;width:100%;margin-top:14px;padding:12px;border:0;border-radius:12px;background:var(--accent,#e0a84a);color:#1a1205;font-weight:700;font-size:16px;cursor:pointer;touch-action:manipulation}
 .opt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-top:1px solid var(--line);font-size:14px}
 .seg2{display:flex;gap:6px;direction:rtl}
 .seg2 button{border:1px solid var(--line);background:var(--surface2);border-radius:10px;padding:8px 11px;font-size:13px;min-width:40px}
@@ -163,12 +167,13 @@ body.cinema .top,body.cinema .status{display:none}
       <div class="hold hidden" id="hold"></div>
       <div class="sheet hidden" id="sheet">
         <div class="pn">
-          <h3>إعدادات الترجمة</h3>
+          <div class="ph"><h3>إعدادات الترجمة</h3><button type="button" class="px" id="setX" aria-label="سكّر">✕</button></div>
           <div class="opt"><span>حجم الخط</span><div class="seg2"><button data-a="size" data-v="-2">A-</button><b id="vSize"></b><button data-a="size" data-v="2">A+</button></div></div>
           <div class="opt"><span>خلفية النص</span><div class="seg2" id="bgSeg"><button data-a="bg" data-v="0">بدون</button><button data-a="bg" data-v="1">خفيفة</button><button data-a="bg" data-v="2">غامقة</button></div></div>
           <div class="opt"><span>مكان النص</span><div class="seg2" id="posSeg"><button data-a="pos" data-v="0">تحت</button><button data-a="pos" data-v="1">أعلى شوي</button><button data-a="pos" data-v="2">فوق</button></div></div>
           <div class="opt"><span>توقيت الترجمة</span><div class="seg2"><button data-a="delay" data-v="-0.5">أبكر</button><b id="vDelay"></b><button data-a="delay" data-v="0.5">أبطأ</button></div></div>
           <div class="opt"><span>الكلام الأصلي تحت الترجمة</span><div class="seg2" id="srcSeg"><button data-a="src" data-v="0">لا</button><button data-a="src" data-v="1">إيه</button></div></div>
+          <button type="button" class="done" id="setDone">تم</button>
         </div>
       </div>
       <div class="ctl" id="ctl">
@@ -665,7 +670,10 @@ window.LocalAudio = (() => {
   function curSeg(t) {
     let lo = 0, hi = segs.length - 1, ans = -1;
     while (lo <= hi) { const m = (lo + hi) >> 1; if (segs[m].start <= t) { ans = m; lo = m + 1; } else hi = m - 1; }
-    return ans >= 0 && t <= segs[ans].end ? ans : -1;
+    if (ans < 0 || t > segs[ans].end) return -1;
+    // الترجمة تطلع وقت الكلام بس: لو السطر طويل بالوقت (فيه صمت) نخفيه بعد ما يخلص الكلام تقريباً
+    const g = segs[ans], n = (g.src || g.ar || "").length;
+    return t <= g.start + Math.max(1.6, n / 11 + 1.2) ? ans : -1;
   }
   function tick() {
     if (!player || !job) return;
@@ -703,8 +711,12 @@ window.LocalAudio = (() => {
   $("#seek").onchange = () => { dragging = false; const D = player?.dur() || duration; player?.seek(($("#seek").value / 1000) * D); lastIdx = -2; };
   $("#playBtn").onclick = () => { if (!player) return; player.playing() ? player.pause() : player.play(); setTimeout(syncPlayBtn, 150); showUI(); };
   $("#setBtn").onclick = (e) => { e.stopPropagation(); $("#sheet").classList.remove("hidden"); };
+  const closeSet = (e) => { if (e) { e.preventDefault(); e.stopPropagation(); } $("#sheet").classList.add("hidden"); showUI(); };
+  $("#setX").onclick = closeSet; $("#setDone").onclick = closeSet;
   $("#sheet").addEventListener("click", (e) => {
-    const b = e.target.closest("button");
+    if (e.target.closest("#setX,#setDone")) return closeSet(e);
+    e.stopPropagation();
+    const b = e.target.closest("button[data-a]");
     if (!b) { if (e.target.id === "sheet") $("#sheet").classList.add("hidden"); return; }
     const v = +b.dataset.v;
     if (b.dataset.a === "size") SET.size = Math.max(12, Math.min(40, SET.size + v));

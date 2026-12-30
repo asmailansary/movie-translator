@@ -620,6 +620,8 @@ def build_lines(segments, words):
         if not text or junk:   # صمت أو موسيقى أو كلام مخترع: ما نعرضه
             continue
         # نستخدم الكلمات بس لو هي نفس نص المقطع بالضبط تقريباً
+        if sw:   # وقت الكلام الفعلي: من أول كلمة لآخر كلمة، بدون الصمت اللي Whisper يحطه بالأطراف
+            s0, s1 = max(s0, sw[0]["s"] - 0.05), min(s1, max(x["e"] for x in sw) + 0.15)
         if sw and difflib.SequenceMatcher(None, _normw(" ".join(x["w"] for x in sw)), _normw(text)).ratio() < 0.92:
             sw = []
         if not sw:
