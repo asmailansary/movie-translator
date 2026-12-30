@@ -359,6 +359,7 @@ def stream_first_chunk(info, workdir: Path):
             with requests.get(url, headers={**headers, "Range": f"bytes=0-{nbytes}"}, proxies={"http": px, "https": px},
                               timeout=60, stream=True) as r:
                 if r.status_code not in (200, 206):
+                    print(f"::warning::أول جزء عن طريق WARP: HTTP {r.status_code}")
                     return None
                 part = workdir / f"c000.part.{f.get('ext') or 'bin'}"
                 with open(part, "wb") as fh:
@@ -384,6 +385,7 @@ def stream_first_chunk(info, workdir: Path):
     except subprocess.TimeoutExpired:
         return None
     if r.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
+        print(f"::warning::أول جزء ما انفك (ffmpeg {r.returncode}) {f.get('format_id')}")
         return None
     d = duration_of(out)
     print(f"✓ أول دقيقتين مباشرة ({d:.0f}s) بعد {time.time() - T0:.0f}s")
@@ -830,11 +832,13 @@ def call_groq(model, system, user_text):
     return data["choices"][0]["message"]["content"] or ""
 
 
-def _wait_gate(svc):
+def _wait_gate(svc, model):
+    """كل موديل له حد دقيقة خاص فيه، فالتهدئة لكل موديل لحاله."""
+    key = f"{svc}/{model}"
     with _gate_lock:
         now = time.time()
-        at = max(now, _gate[svc])
-        _gate[svc] = at + GAP[svc]
+        at = max(now, _gate.get(key, 0.0))
+        _gate[key] = at + GAP[svc]
     if at > now:
         time.sleep(min(at - now, 120))
 
@@ -853,8 +857,12 @@ def call_llm(system, user_text):
             raise UserError("خلص حد الترجمة المجاني لليوم 😅")
         waits = []
         for svc, model in options:
+            ahead = _gate.get(f"{svc}/{model}", 0.0) - time.time()
+            if ahead > 6:   # هالموديل لازم ننتظره: نجرب اللي بعده
+                waits.append(ahead)
+                continue
             try:
-                _wait_gate(svc)
+                _wait_gate(svc, model)
                 return call_gemini(model, system, user_text) if svc == "gemini" else call_groq(model, system, user_text)
             except RateLimited as e:
                 if e.daily:
@@ -864,7 +872,8 @@ def call_llm(system, user_text):
                 else:
                     waits.append(e.wait)
                     with _gate_lock:
-                        _gate[svc] = max(_gate[svc], time.time() + min(e.wait, 120))
+                        k = f"{svc}/{model}"
+                        _gate[k] = max(_gate.get(k, 0.0), time.time() + min(e.wait, 120))
                 last = e
             except UserError as e:   # مفتاح غلط: نوقف الخدمة كلها
                 print(f"::warning::[{svc}] {e}")
@@ -967,7 +976,7 @@ def run():
 
     url = MEDIA_URL or f"https://www.youtube.com/watch?v={VIDEO_ID}"
     # للكلام يكفي صوت خفيف (أسرع تحميل بكثير)
-    audio_fmt = "ba[abr<=96][format_note*=original]/249/250/ba[abr<=96]/139/ba/b" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
+    audio_fmt = "ba[abr<=96][format_note*=original]/139/249/250/ba[abr<=96]/ba/b" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
     st, audio_ready = {}, threading.Event()
     for d in ("a", "q", "v"):
         (workdir / d).mkdir()
