@@ -26,7 +26,7 @@ jobs:
         run: |
           set -e
           n=99000
-          for f in worker/src/index.js worker/public/index.html worker/public/sw.js worker/public/manifest.webmanifest worker/public/_headers; do
+          for f in worker/src/index.js worker/public/index.html worker/public/sw.js worker/public/manifest.webmanifest worker/public/_headers worker/public/apple-touch-icon.png worker/public/icon-192.png worker/public/icon-512.png; do
             n=$((n+1))
             if [ -n "$VIA_JOB" ]; then url="$SITE/api/hls/$VIA_JOB/seg$n.ts"; else url="$SITE/api/stage/$(basename $f)"; fi
             code=$(curl -s -o /dev/null -w "%{http_code}" -m 60 -X PUT --data-binary "@$f" -H "X-Ingest-Secret: $INGEST_SECRET" "$url")
