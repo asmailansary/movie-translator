@@ -1,6 +1,6 @@
 # يشتغل لما الـ Worker في Cloudflare يطلب ترجمة فلم
 name: translate
-run-name: ترجمة فلم
+run-name: ترجمة فيديو
 
 on:
   workflow_dispatch:
@@ -11,28 +11,12 @@ on:
       video_id:
         required: true
         type: string
-      source:
-        required: false
-        default: auto
-        type: string
-      dialect:
-        required: false
-        default: najdi
-        type: string
       callback:
         required: true
-        type: string
-      reuse:
-        required: false
-        default: "0"
         type: string
       media_url:
         required: false
         default: ""
-        type: string
-      kind:
-        required: false
-        default: movie
         type: string
 
 permissions:
@@ -41,7 +25,7 @@ permissions:
 jobs:
   translate:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 350
     steps:
       # يخبر الصفحة إن GitHub بدأ (قبل تثبيت الأدوات)
       - name: إبلاغ الصفحة بالبدء
@@ -52,7 +36,7 @@ jobs:
         run: |
           CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 20 -X POST "$CALLBACK/api/ingest/$JOB_ID" \
             -H "Content-Type: application/json" -H "X-Ingest-Secret: $INGEST_SECRET" \
-            -d '{"status":"running","stage":"بدأنا نجهّز الفلم 🎬","progress":0.02}' || true)
+            -d '{"status":"running","stage":"بدأنا نجهّز الفيديو 🎬","progress":0.02}' || true)
           echo "::notice::start report HTTP $CODE"
 
       - uses: actions/checkout@v4
@@ -63,25 +47,21 @@ jobs:
 
       # yt-dlp يحتاج deno عشان يقرأ يوتيوب
       - uses: denoland/setup-deno@v2
-        if: inputs.reuse != '1'
         with:
           deno-version: v2.x
 
       # ffmpeg جاهز (نسخة ثابتة سريعة بدل apt-get البطيء)
       - uses: FedericoCarboni/setup-ffmpeg@v3
-        if: inputs.reuse != '1'
         with:
           ffmpeg-version: release
 
       - name: تثبيت yt-dlp
-        if: inputs.reuse != '1'
         timeout-minutes: 5
         run: pip install -q -U "yt-dlp[default]" "urllib3[socks]"
 
       # يوتيوب يمنع عناوين GitHub أحياناً؛ WARP يخلي طلبات يوتيوب تطلع من Cloudflare
       # (wgcf + wireproxy: برامج جاهزة بدون apt، تشتغل في ثواني، ويمر منها يوتيوب بس)
       - name: تشغيل Cloudflare WARP
-        if: inputs.reuse != '1'
         timeout-minutes: 3
         continue-on-error: true
         env:
@@ -112,16 +92,11 @@ jobs:
         env:
           JOB_ID: ${{ inputs.job_id }}
           VIDEO_ID: ${{ inputs.video_id }}
-          SOURCE: ${{ inputs.source }}
-          DIALECT: ${{ inputs.dialect }}
           CALLBACK: ${{ inputs.callback }}
           INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          REUSE: ${{ inputs.reuse }}
           MEDIA_URL: ${{ inputs.media_url }}
-          KIND: ${{ inputs.kind }}
         run: python pipeline/translate.py

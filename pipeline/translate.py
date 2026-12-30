@@ -1,10 +1,13 @@
 """
-مترجم الأفلام — الجزء اللي يشتغل على GitHub Actions
-يحمّل صوت الفلم من يوتيوب، يفرّغه لنص (Groq Whisper — مجاني)،
-يترجمه للعربية/اللهجات (Gemini — مجاني، و Groq احتياط)،
-ويرسل الترجمة لـ Cloudflare أول بأول عشان تقدر تبدأ المشاهدة بسرعة.
+فهّمني — الجزء اللي يشتغل على GitHub Actions
+- يسحب الفيديو من أي موقع (yt-dlp يدعم آلاف المواقع)، ويوتيوب صوت بس
+- يفرّغ الكلام لنص (Groq Whisper — مجاني) قطعة قطعة
+- يترجمه نجدي (Gemini — مجاني، و Groq احتياط)
+- يرسل الترجمة لـ Cloudflare أول بأول، والفيديو (لغير يوتيوب) يترفع قطع HLS
+  عشان التشغيل يبدأ قبل ما يخلص كامل، حتى لو الفيديو ساعات.
 
-يعتمد فقط على مكتبات بايثون الأساسية + yt-dlp + ffmpeg.
+الطويل: لو وصلنا حد الخدمة المجانية بالدقيقة ننتظر ونكمل بدل ما نوقف،
+ولو خلص حد موديل باليوم ننتقل لموديل مجاني ثاني.
 """
 import json
 import os
@@ -24,57 +27,30 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 # ───────────────────────── الإعدادات ─────────────────────────
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()          # مجاني: التفريغ الصوتي (+ ترجمة احتياطية)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()      # مجاني: الترجمة الأساسية
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()  # اختياري (مدفوع): أعلى جودة
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()          # فاضي = يختار أحدث موديل Flash تلقائياً
-GROQ_LLM_MODEL = os.environ.get("GROQ_LLM_MODEL", "").strip() or "openai/gpt-oss-120b"
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "").strip() or "claude-sonnet-5-5"
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "").strip() or "whisper-large-v3"
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()          # فاضي = يختار تلقائياً
 YT_COOKIES = os.environ.get("YT_COOKIES", "")
-MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "").strip() or "240")
+MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "").strip() or "300")
 
 JOB_ID = os.environ.get("JOB_ID", "").strip()
 VIDEO_ID = os.environ.get("VIDEO_ID", "").strip()
-SOURCE = os.environ.get("SOURCE", "auto").strip()
-DIALECT = os.environ.get("DIALECT", "najdi").strip()
 CALLBACK = os.environ.get("CALLBACK", "").strip().rstrip("/")
 INGEST_SECRET = os.environ.get("INGEST_SECRET", "").strip()
-REUSE = os.environ.get("REUSE", "0").strip() == "1"   # الكلام الأصلي جاهز من قبل: نترجم بس
-MEDIA_URL = os.environ.get("MEDIA_URL", "").strip()   # مقطع تيك توك/انستا (غير يوتيوب)
-BG_ORDER = ["najdi", "fusha", "hijazi", "yemeni", "egyptian", "iraqi", "moroccan", "libyan", "algerian"]
+MEDIA_URL = os.environ.get("MEDIA_URL", "").strip()   # رابط أي موقع غير يوتيوب
 
-# Groq يرفض الطلبات اللي توقيعها Python-urllib (خطأ 1010)، فنعرّف نفسنا باسم واضح
-UA = "movie-translator/1.0 (+https://github.com/asmailansary/movie-translator)"
+UA = "fahhimni/2.0 (+https://github.com/asmailansary/movie-translator)"
 
-CHUNK_SECONDS = 600          # نقسم الصوت قطع كل وحدة 10 دقائق
-TRANSLATE_BATCH = 50         # عدد الجمل في كل طلب ترجمة
-TRANSLATE_WORKERS = 2        # قليل عشان ما نتعدى حدود الخطط المجانية
+FIRST_CHUNK = 120            # أول قطعة دقيقتين بس: الترجمة تبدأ بسرعة
+CHUNK_SECONDS = 600          # الباقي كل قطعة ١٠ دقايق
+TRANSLATE_BATCH = 60         # عدد الجمل في كل طلب ترجمة
+TRANSLATE_WORKERS = 2
+HLS_SECONDS = 10             # طول كل قطعة فيديو
 
-SOURCE_LANGS = {
-    "auto": {"name": "تلقائي", "code": None},
-    "en": {"name": "الإنجليزية", "code": "en"},
-    "de": {"name": "الألمانية", "code": "de"},
-    "fr": {"name": "الفرنسية", "code": "fr"},
-    "es": {"name": "الإسبانية", "code": "es"},
-    "it": {"name": "الإيطالية", "code": "it"},
-    "tr": {"name": "التركية", "code": "tr"},
-    "ko": {"name": "الكورية", "code": "ko"},
-    "ja": {"name": "اليابانية", "code": "ja"},
-    "hi": {"name": "الهندية", "code": "hi"},
-}
+WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"]   # كل واحد له حد مجاني مستقل
+GROQ_LLMS = ["openai/gpt-oss-120b", "moonshotai/kimi-k2-instruct", "llama-3.3-70b-versatile"]
 
-def _load_dialects():
-    """نفس ملف اللهجات اللي يستخدمه Cloudflare (worker/src/dialects.js) عشان أي تحسين يصير بالمكانين"""
-    path = Path(__file__).resolve().parent.parent / "worker" / "src" / "dialects.js"
-    text = path.read_text(encoding="utf-8").split("export default", 1)[1].strip().rstrip(";")
-    return json.loads(text)
-
-
-DIALECTS = _load_dialects()
-KIND = os.environ.get("KIND", "movie").strip() or "movie"
-if KIND not in ("movie", "clip", "song"):
-    KIND = "movie"
+NAJDI = json.loads((Path(__file__).resolve().parent / "najdi.json").read_text(encoding="utf-8"))
 
 FUSHA_MARKERS = ["سوف", "لن", "لم", "ليس", "ليست", "لست", "لسنا", "ماذا", "لماذا", "هكذا", "الان", "جدا", "ذلك", "تلك",
                  "هؤلاء", "اولئك", "الذي", "التي", "الذين", "ايضا", "حسنا", "انني", "لكنني", "ينبغي", "هل"]
@@ -89,250 +65,358 @@ def _norm(t):
     return t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي")
 
 
-def leaks(dialect, text):
+def leaks(text):
     """كلمات فصحى أو من لهجة ثانية طلعت في سطر مترجم"""
-    d = DIALECTS.get(dialect)
-    if not d or d["group"] == "fusha":
-        return []
     ws = [w for w in _SPLIT.split(_norm(text)) if w]
     st = set(ws)
-    allowed = {"الذي"} if dialect == "yemeni" else set()
-    out = [m for m in FUSHA_MARKERS if m not in allowed and _norm(m) in st]
+    out = [m for m in FUSHA_MARKERS if _norm(m) in st]
     for w in ws:
         if _SA.match(w) and len(w) > 3 and not _SA_OK.match(w):
             out.append(w)
             break
-    out += [a for a in d.get("avoid", []) if _norm(a) in st]
+    out += [a for a in NAJDI.get("avoid", []) if _norm(a) in st]
     return list(dict.fromkeys(out))
 
 
-YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
-MEDIA_ID_RE = re.compile(r"^(?:[A-Za-z0-9_-]{11}|tt_\d{6,25}|ig_[A-Za-z0-9_-]{5,40}|up_[A-Za-z0-9]{20})$")
+class UserError(Exception):
+    pass
 
 
-def extract_video_id(url: str):
-    url = (url or "").strip()
-    if YT_ID_RE.match(url):
-        return url
+class RateLimited(Exception):
+    """الخدمة قالت انتظر. daily=True يعني خلص حد اليوم لهالموديل."""
+
+    def __init__(self, wait, daily, detail=""):
+        super().__init__(detail[:300])
+        self.wait, self.daily = wait, daily
+
+
+# ───────────────────────── الاتصال ─────────────────────────
+def _parse_wait(text, headers):
     try:
-        u = urlparse(url if "://" in url else "https://" + url)
-    except ValueError:
-        return None
-    host = (u.hostname or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    if host.startswith("m."):
-        host = host[2:]
-    vid = None
-    if host == "youtu.be":
-        vid = u.path.strip("/").split("/")[0]
-    elif host in ("youtube.com", "music.youtube.com", "youtube-nocookie.com"):
-        if u.path == "/watch":
-            vid = (parse_qs(u.query).get("v") or [None])[0]
-        else:
-            parts = [p for p in u.path.split("/") if p]
-            if len(parts) >= 2 and parts[0] in ("shorts", "embed", "live", "v"):
-                vid = parts[1]
-    return vid if vid and YT_ID_RE.match(vid) else None
+        ra = float(headers.get("retry-after") or 0)
+    except (TypeError, ValueError):
+        ra = 0
+    m = re.search(r'"retryDelay"\s*:\s*"([\d.]+)s"', text)
+    if m:
+        ra = max(ra, float(m.group(1)))
+    m = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?", text)
+    if m and any(m.groups()):
+        h, mi, s = (float(x) if x else 0 for x in m.groups())
+        ra = max(ra, h * 3600 + mi * 60 + s)
+    return ra or 20
 
 
-
-
-# ───────────────────────── 1) تحميل الصوت ─────────────────────────
-_ROUTE = {"proxy": None}   # الطريقة اللي نجحت مع يوتيوب، نعيد استخدامها
-
-
-def download_audio(vid, workdir: Path, stem="audio", section_end=None, url=None, fmt="bestaudio/best", max_seconds=None):
-    """يسحب الصوت بس (بدون فيديو). للمقاطع السوشل يسحب المقطع نفسه عشان نشغّله."""
-    import yt_dlp  # يُستورد هنا عشان السكربت يشتغل حتى لو كان التحميل معطّل
-    from yt_dlp.utils import download_range_func
-
-    url = url or f"https://www.youtube.com/watch?v={vid}"
-    opts = {
-        "format": fmt,
-        "merge_output_format": "mp4",
-        "outtmpl": str(workdir / f"{stem}.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "retries": 2,
-        "fragment_retries": 3,
-        "extractor_retries": 1,
-        # لو الاتصال علّق (خصوصاً عن طريق WARP) ما ننتظر للأبد: بعد ٢٥ ثانية بدون رد ننتقل للطريق اللي بعده
-        "socket_timeout": 25,
-        "concurrent_fragment_downloads": 4,
-    }
-    if section_end:
-        opts["download_ranges"] = download_range_func(None, [(0, section_end)])
-    if YT_COOKIES.strip():
-        cookie_file = workdir / "cookies.txt"
-        cookie_file.write_text(YT_COOKIES)
-        opts["cookiefile"] = str(cookie_file)
-
-    # نجرب أول عن طريق Cloudflare WARP (لو اشتغل)، وبعدها مباشرة
-    if _ROUTE["proxy"] is not None:
-        routes = [_ROUTE["proxy"]]
-    else:
-        routes = list(dict.fromkeys([os.environ.get("YTDLP_PROXY", "").strip(), ""]))
-    last_err, info = None, {}
-    # لو يوتيوب طلب «تأكد إنك مو روبوت»: نجرّب مشغّلات يوتيوب ثانية (التلفزيون، الجوال) اللي غالباً ما يطلبها
-    clients = [None, ["tv", "web_embedded"], ["mweb", "web_safari"]]
-    if "youtube.com" not in url and "youtu.be" not in url:
-        clients = [None]
-    attempts = [(px, cl) for cl in clients for px in routes]
-    for proxy, client in attempts:
-        o = dict(opts)
-        if proxy:
-            o["proxy"] = proxy
-        if client:
-            o["extractor_args"] = {"youtube": {"player_client": client}}
-        try:
-            with yt_dlp.YoutubeDL(o) as ydl:
-                info = ydl.extract_info(url, download=False)
-                duration = info.get("duration") or 0
-                if max_seconds and duration and duration > max_seconds:
-                    raise UserError("المقطع أطول من ١٠ دقايق 😅 حطه في خانة الأفلام لو كان من يوتيوب")
-                if duration and duration > MAX_MINUTES * 60:
-                    raise UserError(f"الفلم طويل مرة 😅 أطول من {MAX_MINUTES // 60} ساعات")
-                ydl.download([url])
-            print("✓ تم التحميل", stem, "عن طريق WARP" if proxy else "مباشرة", f"({','.join(client)})" if client else "")
-            _ROUTE["proxy"] = proxy
-            break
-        except UserError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            msg = str(e).replace("\n", " ")[:300]
-            print("✗ فشل التحميل", "عن طريق WARP:" if proxy else "مباشرة:", msg)
-            print(f"::warning::download {'warp' if proxy else 'direct'}{'/' + client[0] if client else ''} {stem}: {msg}")
-            last_err = e
-            for p in workdir.glob(f"{stem}.*"):
-                p.unlink(missing_ok=True)
-    else:
-        raise last_err
-
-    files = [p for p in workdir.glob(f"{stem}.*") if p.suffix not in (".part", ".ytdl")]
-    if not files:
-        raise UserError("ما قدرنا نجيب صوت الفلم 😕 جرّب مرة ثانية")
-    w, h = info.get("width") or 0, info.get("height") or 0
-    _ROUTE["aspect"] = round(w / h, 4) if w and h else (info.get("aspect_ratio") or 0)
-    return files[0], info.get("title") or "", info.get("duration") or 0
-
-
-def split_audio(src: Path, workdir: Path, name="chunks"):
-    """يحوّل الصوت لقطع mp3 صغيرة (أحادي 16kHz) ويرجع [(ملف، بداية القطعة، نهايتها)]."""
-    out_dir = workdir / name
-    out_dir.mkdir()
-    subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
-            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
-            "-f", "segment", "-segment_time", str(CHUNK_SECONDS), "-reset_timestamps", "1",
-            str(out_dir / "c%03d.mp3"),
-        ],
-        check=True,
-    )
-    chunks, offset = [], 0.0
-    for f in sorted(out_dir.glob("c*.mp3")):
-        dur = probe_duration(f)
-        chunks.append((f, offset, offset + dur))
-        offset += dur
-    return chunks
-
-
-def split_first(src: Path, workdir: Path):
-    """يقص أول جزء بسرعة عشان تبدأ الترجمة قبل ما يتقطّع الفلم كامل."""
-    out = workdir / "first.mp3"
-    r = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-t", str(CHUNK_SECONDS),
-         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(out)],
-    )
-    if r.returncode != 0 or not out.exists():
-        return None
-    return (out, 0.0, probe_duration(out))
-
-
-def probe_duration(path: Path) -> float:
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
-        capture_output=True, text=True,
-    )
-    try:
-        return float(r.stdout.strip())
-    except ValueError:
-        return float(CHUNK_SECONDS)
-
-
-SECRET_NAMES = {"Groq": "GROQ_API_KEY", "Gemini": "GEMINI_API_KEY", "Claude": "ANTHROPIC_API_KEY"}
-
-
-# ───────────────────────── 2) التفريغ الصوتي (Groq Whisper) ─────────────────────────
-def http_json(url, headers, body: bytes, timeout=300, retries=4, service=""):
+def post(url, headers, body: bytes, timeout=300, service=""):
+    """طلب مع إعادة للأخطاء المؤقتة. 429 يرجع RateLimited عشان اللي ينادي يقرر."""
     last = None
-    for attempt in range(retries):
+    for attempt in range(4):
         req = urllib.request.Request(url, data=body, headers={"User-Agent": UA, **headers}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "ignore")[:400]
-            last = f"HTTP {e.code}: {detail}"
+            text = e.read().decode("utf-8", "ignore")
+            last = f"HTTP {e.code}: {text[:300]}"
             if e.code in (401, 403):
-                print(f"::warning::{service} HTTP {e.code}: {detail[:250]}")
+                print(f"::warning::{service} HTTP {e.code}: {text[:250]}")
                 raise UserError(f"فيه مشكلة في إعدادات الأداة 🛠️ (مفتاح {service or 'خدمة'})")
-            if e.code in (429, 500, 502, 503, 504, 529):
-                wait = float(e.headers.get("retry-after") or (5 * (attempt + 1)))
-                time.sleep(min(wait, 60))
+            if e.code == 429:
+                daily = bool(re.search(r"PerDay|per day|\(RPD\)|\(TPD\)|\(ASD\)|daily", text, re.I))
+                raise RateLimited(_parse_wait(text, e.headers), daily, f"{service}: {text}")
+            if e.code in (500, 502, 503, 504, 529):
+                time.sleep(4 * (attempt + 1))
                 continue
+            if e.code in (400, 404) and re.search(r"model.{0,80}(not found|decommission|does not exist|not supported)", text, re.I):
+                raise RateLimited(99999, True, f"{service} model gone: {text}")
             raise RuntimeError(last)
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             last = str(e)
             time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"فشل الاتصال بعد عدة محاولات: {last}")
+    raise RuntimeError(f"فشل الاتصال: {last}")
 
 
-def transcribe_chunk(path: Path, offset: float, lang):
-    """يفرّغ قطعة صوت ويرجع سطور ترجمة بتوقيت دقيق (من توقيت كل كلمة)."""
+# ───────────────────────── إرسال التقدم لـ Cloudflare ─────────────────────────
+_report_lock = threading.Lock()   # تحديث واحد بالمرة عشان ما يضيع شي
+_last_report = {"t": time.time()}
+
+
+def report(**payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    with _report_lock:
+        for attempt in range(5):
+            req = urllib.request.Request(
+                f"{CALLBACK}/api/ingest/{JOB_ID}", data=body, method="POST",
+                headers={"Content-Type": "application/json", "X-Ingest-Secret": INGEST_SECRET, "User-Agent": UA})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    r.read()
+                    _last_report["t"] = time.time()
+                    return
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403, 404):
+                    raise RuntimeError(f"Cloudflare رفض التحديث (HTTP {e.code})")
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                pass
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError("ما قدرت أوصل لـ Cloudflare.")
+
+
+def heartbeat(stop: threading.Event):
+    """لو انتظرنا حد الخدمة المجانية، نطمّن Cloudflare إن الشغل ماشي (عشان ما يحسبه واقف)."""
+    while not stop.wait(60):
+        if time.time() - _last_report["t"] > 240:
+            try:
+                report(alive=1)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def put_file(path_url, data: bytes, ctype):
+    for attempt in range(5):
+        req = urllib.request.Request(f"{CALLBACK}{path_url}", data=data, method="PUT",
+                                     headers={"X-Ingest-Secret": INGEST_SECRET, "User-Agent": UA, "Content-Type": ctype})
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                r.read()
+                return
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404, 413):
+                raise RuntimeError(f"رفع {path_url} انرفض HTTP {e.code}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            pass
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"ما قدرت أرفع {path_url}")
+
+
+# ───────────────────────── 1) التحميل ─────────────────────────
+_ROUTE = {"proxy": None}
+
+
+def ydl_download(url, workdir: Path, stem, fmt):
+    """يسحب من أي موقع. يجرب عن طريق WARP وبعدها مباشرة، ومشغّلات يوتيوب البديلة."""
+    import yt_dlp
+
+    opts = {
+        "format": fmt, "merge_output_format": "mp4", "outtmpl": str(workdir / f"{stem}.%(ext)s"),
+        "quiet": True, "no_warnings": True, "noplaylist": True, "retries": 3, "fragment_retries": 5,
+        "extractor_retries": 1, "socket_timeout": 25, "concurrent_fragment_downloads": 8,
+    }
+    if YT_COOKIES.strip():
+        cf = workdir / "cookies.txt"
+        cf.write_text(YT_COOKIES)
+        opts["cookiefile"] = str(cf)
+    routes = [_ROUTE["proxy"]] if _ROUTE["proxy"] is not None else list(dict.fromkeys([os.environ.get("YTDLP_PROXY", "").strip(), ""]))
+    is_yt = "youtube.com" in url or "youtu.be" in url
+    clients = [None, ["tv", "web_embedded"], ["mweb", "web_safari"]] if is_yt else [None]
+    last = None
+    for client in clients:
+        for proxy in routes:
+            o = dict(opts)
+            if proxy:
+                o["proxy"] = proxy
+            if client:
+                o["extractor_args"] = {"youtube": {"player_client": client}}
+            try:
+                with yt_dlp.YoutubeDL(o) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info.get("_type") == "playlist" and info.get("entries"):
+                        info = next(e for e in info["entries"] if e)
+                    if info.get("is_live"):
+                        raise UserError("هذا بث مباشر 📡 حط رابط فيديو مسجّل")
+                    dur = info.get("duration") or 0
+                    if dur and dur > MAX_MINUTES * 60:
+                        raise UserError(f"الفيديو طويل مرة 😅 أطول من {MAX_MINUTES // 60} ساعات")
+                    ydl.process_ie_result(info, download=True)
+                _ROUTE["proxy"] = proxy
+                print("✓", stem, "عن طريق WARP" if proxy else "مباشرة", client or "")
+                files = [p for p in workdir.glob(f"{stem}.*") if p.suffix not in (".part", ".ytdl", ".txt")]
+                if not files:
+                    raise RuntimeError("ما نزل ملف")
+                return max(files, key=lambda p: p.stat().st_size), info
+            except UserError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                msg = str(e).replace("\n", " ")[:300]
+                print(f"::warning::download {stem} {'warp' if proxy else 'direct'}{'/' + client[0] if client else ''}: {msg}")
+                last = e
+                for p in workdir.glob(f"{stem}.*"):
+                    p.unlink(missing_ok=True)
+    raise last
+
+
+def to_audio(src: Path, out: Path, start=None, length=None):
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if start:
+        cmd += ["-ss", str(start)]
+    cmd += ["-i", str(src)]
+    if length:
+        cmd += ["-t", str(length)]
+    cmd += ["-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(out)]
+    return subprocess.run(cmd).returncode == 0 and out.exists() and out.stat().st_size > 1000
+
+
+def stream_info(path: Path, sel, entries):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", sel, "-show_entries", entries, "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    return r.stdout.strip().split("\n")[0].strip()
+
+
+def duration_of(path: Path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def make_chunks(audio: Path, workdir: Path, out_q: queue.Queue):
+    """أول دقيقتين على طول، وبعدها قطع ١٠ دقايق."""
+    total = duration_of(audio)
+    first = workdir / "c000.mp3"
+    if not to_audio(audio, first, length=FIRST_CHUNK):
+        raise UserError("ما قدرنا نقرا صوت الفيديو 😕")
+    d0 = duration_of(first)
+    out_q.put((first, 0.0, d0))
+    if d0 < FIRST_CHUNK - 1:
+        return
+    start, n = float(FIRST_CHUNK), 1
+    while total == 0 or start < total - 0.5:
+        p = workdir / f"c{n:03d}.mp3"
+        if not to_audio(audio, p, start=start, length=CHUNK_SECONDS):
+            break
+        d = duration_of(p)
+        if d < 0.5:
+            break
+        out_q.put((p, start, start + d))
+        start += d
+        n += 1
+        if d < CHUNK_SECONDS - 1:
+            break
+
+
+# ───────────────────────── 2) الفيديو لغير يوتيوب (HLS) ─────────────────────────
+def hls_worker(video: Path, workdir: Path, state: dict):
+    """يقطّع الفيديو قطع HLS ويرفعها أول بأول، فالتشغيل يبدأ قبل ما يخلص."""
+    out = workdir / "hls"
+    out.mkdir()
+    v = stream_info(video, "v:0", "stream=codec_name,height")
+    a = stream_info(video, "a:0", "stream=codec_name")
+    vname, _, h = v.partition(",")
+    copy_v = vname == "h264" and (not h.isdigit() or int(h) <= 720)
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-map", "0:v:0", "-map", "0:a:0?"]
+    cmd += ["-c:v", "copy"] if copy_v else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+                                            "-vf", "scale=-2:'min(480,ih)'", "-g", "48", "-sc_threshold", "0", "-pix_fmt", "yuv420p"]
+    cmd += ["-c:a", "copy"] if a == "aac" else ["-c:a", "aac", "-b:a", "96k", "-ac", "2"]
+    cmd += ["-f", "hls", "-hls_time", str(HLS_SECONDS), "-hls_playlist_type", "event",
+            "-hls_segment_filename", str(out / "seg%05d.ts"), str(out / "index.m3u8")]
+    print("HLS:", "نسخ مباشر" if copy_v else "تحويل", v, a)
+    proc = subprocess.Popen(cmd)
+    sent, last_pl = set(), ""
+    pool = ThreadPoolExecutor(4)
+
+    def upload_ready(final):
+        nonlocal last_pl
+        pl_path = out / "index.m3u8"
+        if not pl_path.exists():
+            return
+        pl = pl_path.read_text()
+        segs = re.findall(r"^(seg\d{5}\.ts)$", pl, re.M)
+        new = [s for s in segs if s not in sent]
+        list(pool.map(lambda s: put_file(f"/api/hls/{JOB_ID}/{s}", (out / s).read_bytes(), "video/mp2t"), new))
+        sent.update(new)
+        if pl != last_pl and segs:
+            # يبدأ من أول الفيديو حتى لو للحين يترفع
+            body = pl.replace("#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES", 1)
+            put_file(f"/api/hls/{JOB_ID}/index.m3u8", body.encode(), "application/vnd.apple.mpegurl")
+            last_pl = pl
+            if not state.get("ready") and (len(segs) >= 3 or final):
+                state["ready"] = True
+                report(media_ready=True)
+
+    try:
+        while proc.poll() is None:
+            time.sleep(3)
+            upload_ready(False)
+        if proc.returncode != 0:
+            raise RuntimeError("ffmpeg HLS فشل")
+        upload_ready(True)
+        thumb = workdir / "thumb.jpg"
+        d = duration_of(video)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", str(min(60, d * 0.1)), "-i", str(video),
+                        "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", str(thumb)])
+        if thumb.exists():
+            put_file(f"/api/hls/{JOB_ID}/thumb.jpg", thumb.read_bytes(), "image/jpeg")
+        size = sum(p.stat().st_size for p in out.glob("*.ts"))
+        report(media_done=True, media_bytes=size, thumb=thumb.exists())
+        print(f"✓ الفيديو انرفع: {len(sent)} قطعة، {size / 1e6:.0f} ميقا")
+    except Exception as e:  # noqa: BLE001
+        state["error"] = e
+        print("::warning::HLS", str(e)[:300])
+    finally:
+        pool.shutdown()
+
+
+# ───────────────────────── 3) التفريغ (Groq Whisper) ─────────────────────────
+_whisper = {"dead": set()}
+
+
+def transcribe_chunk(path: Path, offset: float):
+    """يفرّغ قطعة. لو خلص حد موديل ينتقل للثاني، ولو الاثنين وصلوا الحد ينتظر ويكمل."""
+    waited = 0
+    while True:
+        models = [m for m in WHISPER_MODELS if m not in _whisper["dead"]]
+        if not models:
+            raise UserError("خلص حد تحويل الكلام المجاني لليوم 😅 جرّب بكرة، واللي انترجم محفوظ")
+        waits = []
+        for model in models:
+            try:
+                data = _whisper_call(path, model)
+                return [{"start": round(offset + l["start"], 2), "end": round(offset + l["end"], 2), "src": l["src"]}
+                        for l in build_lines(data.get("segments") or [], data.get("words") or [])]
+            except RateLimited as e:
+                print(f"::warning::{model} limit wait={e.wait:.0f}s daily={e.daily}")
+                if e.daily and e.wait > 1800:
+                    _whisper["dead"].add(model)
+                else:
+                    waits.append(e.wait)
+        if waits:
+            w = min(max(min(waits), 5), 900)
+            waited += w
+            if waited > 3 * 3600:
+                raise UserError("الخدمة المجانية زحمة مرة الحين 😕 جرّب بعد شوي")
+            if w > 60:
+                report(stage=f"وصلنا حد الخدمة المجانية، نكمل بعد {int(w // 60) + 1} دقايق ⏳")
+            time.sleep(w)
+
+
+def _whisper_call(path: Path, model):
     boundary = "----mt" + uuid.uuid4().hex
-    fields = [("model", WHISPER_MODEL), ("response_format", "verbose_json"), ("temperature", "0"),
+    fields = [("model", model), ("response_format", "verbose_json"), ("temperature", "0"),
               ("timestamp_granularities[]", "segment"), ("timestamp_granularities[]", "word")]
-    if lang:
-        fields.append(("language", lang))
-    parts = []
-    for k, v in fields:
-        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
-    parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
-        f"Content-Type: audio/mpeg\r\n\r\n".encode()
-        + path.read_bytes()
-        + b"\r\n"
-    )
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields]
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{path.name}"\r\n'
+                 f"Content-Type: audio/mpeg\r\n\r\n".encode() + path.read_bytes() + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
-    data = http_json(
-        "https://api.groq.com/openai/v1/audio/transcriptions",
-        {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
-        b"".join(parts), service="Groq",
-    )
-    return [{"start": round(offset + l["start"], 2), "end": round(offset + l["end"], 2), "src": l["src"]}
-            for l in build_lines(data.get("segments") or [], data.get("words") or [])]
+    return post("https://api.groq.com/openai/v1/audio/transcriptions",
+                {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                b"".join(parts), service="Groq")
 
 
-MAX_LINE_SECONDS = 6.0     # أطول مدة لسطر الترجمة على الشاشة
-MAX_LINE_CHARS = 90        # أطول سطر (بالحروف الأصلية)
-PAUSE_BREAK = 0.9          # سكتة أطول من كذا = سطر جديد
-MIN_SHOW = 0.8             # أقل مدة يظهر فيها السطر
+MAX_LINE_SECONDS = 6.0
+MAX_LINE_CHARS = 90
+PAUSE_BREAK = 0.9
+MIN_SHOW = 0.8
 
 
 def build_lines(segments, words):
-    """يبني سطور الترجمة من الكلمات: يبدأ السطر مع أول كلمة وينتهي مع آخر كلمة."""
-    words = sorted(
-        ({"w": str(w.get("word", "")).strip(), "s": float(w["start"]), "e": float(w["end"])}
-         for w in words if str(w.get("word", "")).strip() and "start" in w and "end" in w),
-        key=lambda x: x["s"],
-    )
+    """سطور الترجمة من توقيت الكلمات: يبدأ السطر مع أول كلمة وينتهي مع آخر كلمة."""
+    words = sorted(({"w": str(w.get("word", "")).strip(), "s": float(w["start"]), "e": float(w["end"])}
+                    for w in words if str(w.get("word", "")).strip() and "start" in w and "end" in w), key=lambda x: x["s"])
     lines, wi = [], 0
     for seg in segments:
         text = (seg.get("text") or "").strip()
-        if not text or (seg.get("no_speech_prob") or 0) > 0.85:   # موسيقى أو صمت
+        if not text or (seg.get("no_speech_prob") or 0) > 0.85:
             while wi < len(words) and (words[wi]["s"] + words[wi]["e"]) / 2 <= float(seg["end"]):
                 wi += 1
             continue
@@ -342,7 +426,7 @@ def build_lines(segments, words):
             if (words[wi]["s"] + words[wi]["e"]) / 2 >= s0 - 0.3:
                 sw.append(words[wi])
             wi += 1
-        if not sw:   # ما فيه توقيت كلمات: نرجع لتوقيت الجملة
+        if not sw:
             lines.append({"start": s0, "end": s1, "src": text})
             continue
         cur = []
@@ -351,14 +435,13 @@ def build_lines(segments, words):
                 dur = w["e"] - cur[0]["s"]
                 chars = sum(len(x["w"]) + 1 for x in cur) + len(w["w"])
                 gap = w["s"] - cur[-1]["e"]
-                ends_sentence = cur[-1]["w"][-1:] in ".?!…" and len(cur) >= 2
-                if dur > MAX_LINE_SECONDS or chars > MAX_LINE_CHARS or gap > PAUSE_BREAK or ends_sentence:
+                ends = cur[-1]["w"][-1:] in ".?!…" and len(cur) >= 2
+                if dur > MAX_LINE_SECONDS or chars > MAX_LINE_CHARS or gap > PAUSE_BREAK or ends:
                     lines.append(_line(cur))
                     cur = []
             cur.append(w)
         if cur:
             lines.append(_line(cur))
-    # أقل مدة ظهور، بدون ما يغطي السطر اللي بعده
     for i, l in enumerate(lines):
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else l["end"] + 5
         if l["end"] - l["start"] < MIN_SHOW:
@@ -368,176 +451,157 @@ def build_lines(segments, words):
 
 
 def _line(ws):
-    text = " ".join(x["w"] for x in ws)
-    text = re.sub(r"\s+([,.?!…:;])", r"\1", text)
+    text = re.sub(r"\s+([,.?!…:;])", r"\1", " ".join(x["w"] for x in ws))
     return {"start": ws[0]["s"], "end": ws[-1]["e"] + 0.15, "src": text}
 
 
-def split_long_segments(segs, max_len=7.0):
-    """صار التقسيم يتم بتوقيت الكلمات داخل build_lines؛ نخليها للتوافق."""
-    return segs
-
-
-# ───────────────────────── 3) الترجمة (Gemini / Groq / Claude) ─────────────────────────
-KIND_NOTE = {
-    "movie": "هذا حوار فلم.",
-    "clip": "هذا مقطع قصير من السوشل ميديا: الكلام عفوي وسريع، خلّ الترجمة خفيفة وعفوية.",
-    "song": "هذي أغنية: ترجم الكلمات اللي تنسمع بإحساسها وعاطفتها بنفس اللهجة، جمل قصيرة فيها شاعرية بدون فصحى، ولا تشرح ولا تضيف كلام من عندك.",
-}
-
-
-def build_system_prompt(dialect_key, title, kind=None):
-    d = DIALECTS.get(dialect_key) or DIALECTS["najdi"]
-    fusha = d["group"] == "fusha"
+# ───────────────────────── 4) الترجمة النجدية ─────────────────────────
+def build_system_prompt(title):
+    d = NAJDI
     lines = [
-        "أنت مترجم ترجمة أفلام (Subtitles) محترف، وابن البلد نفسه، تترجم للعربية.",
-        f"المطلوب: {'الفصحى' if fusha else 'اللهجة ' + d['name']} {'' if fusha else '١٠٠٪، كأن اللي يتكلم واحد من أهلها'}.",
+        "أنت مترجم ترجمة أفلام (Subtitles) محترف، وابن نجد نفسه، تترجم من أي لغة للهجة النجدية.",
+        "المطلوب: اللهجة النجدية ١٠٠٪، كأن اللي يتكلم واحد من أهل الرياض.",
         f"مين يتكلم: {d['who']}",
-        KIND_NOTE.get(kind or KIND, KIND_NOTE["movie"]),
+        "هذا حوار فيديو (فلم أو مسلسل أو مقطع).",
         f"العنوان: {title or 'غير معروف'}",
+        "", "قاموس اللهجة:", *[f"- بدل «{a}» قل: {b}" for a, b in d["words"]],
+        "", "قواعد اللهجة:", *["- " + g for g in d["grammar"]],
+        "", "ممنوع نهائياً:",
+        "- أي كلمة فصحى مثل: سوف، سـ قبل الفعل، لن، لم، ليس، ماذا، لماذا، هكذا، الآن، جداً، ذلك، تلك، هؤلاء، الذي، التي، أيضاً، حسناً، ينبغي، هل.",
+        "- الإعراب والتنوين والمثنى الفصيح.",
     ]
-    if d["words"]:
-        lines += ["", "قاموس اللهجة:"] + [f"- بدل «{a}» قل: {b}" for a, b in d["words"]]
-    lines += ["", "قواعد اللهجة:"] + ["- " + g for g in d["grammar"]]
-    if not fusha:
-        lines += ["", "ممنوع نهائياً:",
-                  "- أي كلمة فصحى مثل: سوف، سـ قبل الفعل، لن، لم، ليس، ماذا، لماذا، هكذا، الآن، جداً، ذلك، تلك، هؤلاء، الذي، التي، أيضاً، حسناً، ينبغي، هل.",
-                  "- الإعراب والتنوين والمثنى الفصيح."]
-        if d.get("avoid"):
-            lines.append(f"- كلمات لهجات ثانية ما تنقال في {d['name']}: {'، '.join(d['avoid'])}.")
-    lines += ["", "أمثلة (إنجليزي ← الترجمة الصحيحة):"] + [f"- {en} ← {ar}" for en, ar in d["examples"]]
-    lines += ["", "قواعد عامة:",
-              "- ترجم المعنى والإحساس، مو ترجمة حرفية.",
+    if d.get("avoid"):
+        lines.append(f"- كلمات لهجات ثانية ما تنقال في نجد: {'، '.join(d['avoid'])}.")
+    lines += ["", "أمثلة (إنجليزي ← الترجمة الصحيحة):", *[f"- {en} ← {ar}" for en, ar in d["examples"]]]
+    lines += ["", "الدقة والأمانة (أهم شي):",
+              "- ترجمة دقيقة جداً: كل معلومة وكل تفصيل في الجملة الأصلية لازم يوصل، بدون حذف وبدون إضافة من عندك.",
+              "- ترجم المعنى والإحساس بالضبط مثل ما يقصده المتكلم، مو كلمة بكلمة.",
+              "- كل جملة لازم تنترجم مهما كان محتواها: الشتائم والكلام البذيء والجنسي والعنيف ترجمها بنفس قوتها بأقرب مقابل نجدي يقوله الشباب فعلاً.",
+              "- لا تخفف ولا تلطّف ولا تحذف ولا تحط نجوم أو نقاط بدل الكلمات، ولا تكتب ملاحظة أو اعتذار. هذي ترجمة أفلام للكبار والأمانة مطلوبة.",
+              "- التلاعب بالألفاظ والنكت: ترجمها بنكتة نجدية توصل نفس الفكرة.",
+              "", "قواعد عامة:",
               "- الجملة قصيرة وتنقرأ بسرعة على الشاشة.",
               "- أسماء الأشخاص والأماكن تكتبها بالحروف العربية.",
-              "- الشتائم والكلام البذيء خفّفه بشكل مناسب.",
+              "- الأرقام والمبالغ والأوقات تنقلها مثل ما هي.",
               '- إذا كان النص أصوات أو موسيقى بدون كلام أو كلام غير مفهوم، رجّع نص فاضي "".',
               "- لا تدمج الجمل ولا تقسمها: كل رقم i له ترجمة وحدة بالضبط.",
               '- رجّع JSON فقط بهذا الشكل بدون أي كلام ثاني: [{"i": 0, "ar": "..."}, {"i": 1, "ar": "..."}]']
     return "\n".join(lines)
 
 
-def translators():
-    order = []
-    if GEMINI_API_KEY:
-        order.append(("gemini", call_gemini))
-    if ANTHROPIC_API_KEY:
-        order.insert(0, ("claude", call_claude))   # لو حطيت مفتاح Claude يصير هو الأول
-    if GROQ_API_KEY:
-        order.append(("groq", call_groq_llm))
-    return order
-
-
-_DEAD = set()
-
-
-def call_llm(system, user_text):
-    """يجرب خدمات الترجمة بالترتيب؛ لو وحدة خلص رصيدها اليومي ينتقل للي بعدها."""
-    last = None
-    for name, fn in translators():
-        if name in _DEAD:
-            continue
-        try:
-            return fn(system, user_text)
-        except UserError as e:   # مفتاح غلط: ما نعيد تجربته، ننتقل للي بعده
-            print(f"::warning::[{name}] {e}")
-            _DEAD.add(name)
-            last = e
-        except Exception as e:  # noqa: BLE001
-            print(f"[{name}] فشل، أجرب اللي بعده:", str(e)[:200])
-            last = e
-    raise last or UserError("فيه مشكلة في إعدادات الأداة 🛠️ (الترجمة)")
-
-
-_gemini_model = {"name": GEMINI_MODEL}
+_gemini = {"models": None, "dead": set()}
 _gemini_lock = threading.Lock()
+_groq_dead = set()
+_gate = {"gemini": 0.0, "groq": 0.0}   # أقرب وقت نقدر نرسل فيه لكل خدمة
+_gate_lock = threading.Lock()
+GAP = {"gemini": 4.0, "groq": 2.0}     # تهدئة بين الطلبات عشان ما نوصل حد الدقيقة
 
 
-def pick_gemini_model():
-    """يختار أحدث موديل Flash متاح في الخطة المجانية."""
+def gemini_models():
+    """موديلات Flash المجانية مرتبة من الأفضل؛ كل واحد له حد يومي مستقل."""
     with _gemini_lock:
-        if _gemini_model["name"]:
-            return _gemini_model["name"]
-        req = urllib.request.Request(
-            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
-            headers={"x-goog-api-key": GEMINI_API_KEY, "User-Agent": UA},
-        )
+        if _gemini["models"] is not None:
+            return _gemini["models"]
+        if GEMINI_MODEL:
+            _gemini["models"] = [GEMINI_MODEL]
+            return _gemini["models"]
+        req = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                                     headers={"x-goog-api-key": GEMINI_API_KEY, "User-Agent": UA})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 models = json.loads(r.read().decode("utf-8")).get("models", [])
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "ignore")[:250]
-            print(f"::warning::Gemini models HTTP {e.code}: {detail}")
-            if e.code in (400, 401, 403):
-                raise UserError("فيه مشكلة في إعدادات الأداة 🛠️ (مفتاح Gemini)")
-            raise
-        bad = ("lite", "image", "tts", "live", "audio", "embed", "exp", "preview", "thinking", "8b")
+        except (urllib.error.URLError, TimeoutError) as e:
+            print(f"::warning::Gemini models: {e}")
+            _gemini["models"] = []
+            return []
+        bad = ("image", "tts", "live", "audio", "embed", "exp", "preview", "thinking", "8b", "learnlm", "robotics")
         names = [m["name"].split("/", 1)[1] for m in models
                  if "generateContent" in (m.get("supportedGenerationMethods") or [])
-                 and "flash" in m["name"] and not any(b in m["name"] for b in bad)]
-        if not names:   # لو ما لقى نسخة مستقرة، يقبل التجريبية
-            names = [m["name"].split("/", 1)[1] for m in models
-                     if "generateContent" in (m.get("supportedGenerationMethods") or [])
-                     and "flash" in m["name"] and not any(b in m["name"] for b in bad[:6])]
-        if not names:
-            raise RuntimeError("ما لقيت موديل Gemini Flash متاح لهذا المفتاح.")
+                 and "flash" in m["name"] and not any(b in m["name"] for b in bad)
+                 and not m["name"].endswith("-latest")]
 
-        def ver(n):
-            return [int(x) for x in re.findall(r"\d+", n)] or [0]
-        _gemini_model["name"] = sorted(names, key=ver)[-1]
-        print("✓ موديل Gemini المختار:", _gemini_model["name"])
-        return _gemini_model["name"]
+        def rank(n):
+            v = [int(x) for x in re.findall(r"\d+", n.split("flash")[0])] or [0]
+            return (0 if "lite" in n else 1, v)
+        _gemini["models"] = sorted(set(names), key=rank, reverse=True)[:5]
+        print("✓ موديلات Gemini:", _gemini["models"])
+        return _gemini["models"]
 
 
-def call_gemini(system, user_text):
-    model = pick_gemini_model()
+SAFETY_OFF = [{"category": c, "threshold": "BLOCK_NONE"} for c in (
+    "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")]
+
+
+def call_gemini(model, system, user_text):
     body = json.dumps({
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-        "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json", "maxOutputTokens": 8192},
+        "safetySettings": SAFETY_OFF,
+        "generationConfig": {"temperature": 0.3, "responseMimeType": "application/json", "maxOutputTokens": 12000},
     }).encode("utf-8")
-    try:
-        data = http_json(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-            body, retries=3, service="Gemini",
-        )
-    except RuntimeError as e:
-        if "HTTP 404" in str(e) and not GEMINI_MODEL:   # الموديل انسحب؛ نختار غيره
-            _gemini_model["name"] = ""
-        raise
-    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-    return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    data = post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, body, service="Gemini")
+    cand = (data.get("candidates") or [{}])[0]
+    if (data.get("promptFeedback") or {}).get("blockReason") or cand.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST"):
+        raise RuntimeError("Gemini رفض المحتوى")
+    return "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [] if not p.get("thought"))
 
 
-def call_groq_llm(system, user_text):
-    body = json.dumps({
-        "model": GROQ_LLM_MODEL,
-        "temperature": 0.4,
-        "max_completion_tokens": 8000,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_text}],
-    }).encode("utf-8")
-    data = http_json(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-        body, service="Groq",
-    )
+def call_groq(model, system, user_text):
+    body = json.dumps({"model": model, "temperature": 0.3, "max_completion_tokens": 8000,
+                       "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_text}]}).encode("utf-8")
+    data = post("https://api.groq.com/openai/v1/chat/completions",
+                {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}, body, service="Groq")
     return data["choices"][0]["message"]["content"] or ""
 
 
-def call_claude(system, user_text):
-    body = json.dumps({
-        "model": CLAUDE_MODEL,
-        "max_tokens": 8000,
-        "system": system,
-        "messages": [{"role": "user", "content": user_text}],
-    }).encode("utf-8")
-    data = http_json(
-        "https://api.anthropic.com/v1/messages",
-        {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        body, service="Claude",
-    )
-    return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+def _wait_gate(svc):
+    with _gate_lock:
+        now = time.time()
+        at = max(now, _gate[svc])
+        _gate[svc] = at + GAP[svc]
+    if at > now:
+        time.sleep(min(at - now, 120))
+
+
+_quota_note = {"hit": False}
+
+
+def call_llm(system, user_text):
+    """يجرب Gemini (كل موديلاته) وبعدها Groq. حد الدقيقة: ننتظر ونكمل. حد اليوم: الموديل اللي بعده."""
+    waited, last = 0.0, None
+    while True:
+        options = [("gemini", m) for m in (gemini_models() if GEMINI_API_KEY else []) if m not in _gemini["dead"]]
+        options += [("groq", m) for m in (GROQ_LLMS if GROQ_API_KEY else []) if m not in _groq_dead]
+        if not options:
+            _quota_note["hit"] = True
+            raise UserError("خلص حد الترجمة المجاني لليوم 😅")
+        waits = []
+        for svc, model in options:
+            try:
+                _wait_gate(svc)
+                return call_gemini(model, system, user_text) if svc == "gemini" else call_groq(model, system, user_text)
+            except RateLimited as e:
+                if e.daily:
+                    print(f"::warning::{svc}/{model} خلص حده اليومي")
+                    (_gemini["dead"] if svc == "gemini" else _groq_dead).add(model)
+                else:
+                    waits.append(e.wait)
+                    with _gate_lock:
+                        _gate[svc] = max(_gate[svc], time.time() + min(e.wait, 120))
+                last = e
+            except UserError as e:   # مفتاح غلط: نوقف الخدمة كلها
+                print(f"::warning::[{svc}] {e}")
+                (_gemini["dead"] if svc == "gemini" else _groq_dead).update(gemini_models() if svc == "gemini" else GROQ_LLMS)
+                last = e
+            except Exception as e:  # noqa: BLE001
+                print(f"[{svc}/{model}] فشل:", str(e)[:200])
+                last = e
+        w = min(max(min(waits) if waits else 10, 3), 120)
+        waited += w
+        if waited > 1800:
+            raise RuntimeError(f"الترجمة ما ضبطت: {last}")
+        time.sleep(w)
 
 
 def parse_translation(text, n):
@@ -555,84 +619,58 @@ def parse_translation(text, n):
     return out
 
 
-def fix_leaks(segs, out, system, dialect, llm=None):
-    """الأسطر اللي فيها فصحى أو لهجة ثانية نعيدها بطلب صغير وحيد"""
-    bad = [(i, leaks(dialect, t)) for i, t in enumerate(out) if t]
+def fix_leaks(segs, out, system):
+    bad = [(i, leaks(t)) for i, t in enumerate(out) if t]
     bad = [(i, w) for i, w in bad if w]
     if not bad:
         return out
-    user = ("هذي أسطر ترجمتها وفيها كلمات مو من اللهجة المطلوبة. أعد كتابة كل سطر باللهجة ١٠٠٪ بنفس المعنى:\n" +
+    user = ("هذي أسطر ترجمتها وفيها كلمات مو نجدية. أعد كتابة كل سطر نجدي ١٠٠٪ بنفس المعنى بالضبط وبنفس قوة الكلام:\n" +
             json.dumps({"الأسطر": [{"i": i, "t": segs[i]["src"], "ترجمتك": out[i], "كلمات_غلط": w} for i, w in bad]}, ensure_ascii=False))
     try:
-        fixed = parse_translation((llm or call_llm)(system, user), len(segs))
+        fixed = parse_translation(call_llm(system, user), len(segs))
     except Exception:  # noqa: BLE001
         return out
     if fixed:
         for i, w in bad:
-            if fixed[i] and len(leaks(dialect, fixed[i])) < len(w):
+            if fixed[i] and len(leaks(fixed[i])) < len(w):
                 out[i] = fixed[i]
-    print(f"تدقيق اللهجة: {len(bad)} سطر فيه كلمات غلط، انصلح منها {sum(1 for i, w in bad if len(leaks(dialect, out[i])) < len(w))}")
     return out
 
 
-def translate_batch(segs, system, context, llm=None, strict=False, dialect=None):
-    payload = {
-        "سياق_سابق": context,
-        "الجمل": [{"i": i, "t": s["src"]} for i, s in enumerate(segs)],
-    }
-    user = "ترجم هذي الجمل (السياق السابق للفهم فقط، لا تترجمه):\n" + json.dumps(payload, ensure_ascii=False)
+def translate_batch(segs, system, context, after):
+    payload = {"سياق_قبل": context, "الجمل": [{"i": i, "t": s["src"]} for i, s in enumerate(segs)], "سياق_بعد": after}
+    user = "ترجم «الجمل» بس (السياق قبل وبعد للفهم فقط، لا تترجمه):\n" + json.dumps(payload, ensure_ascii=False)
     for _ in range(3):
         try:
-            result = parse_translation((llm or call_llm)(system, user), len(segs))
-        except Exception:  # noqa: BLE001
-            if strict:
-                raise
+            result = parse_translation(call_llm(system, user), len(segs))
+        except Exception as e:  # noqa: BLE001
+            print("::warning::ترجمة دفعة:", str(e)[:200])
+            if _quota_note["hit"]:
+                break
             result = None
-        if result and sum(1 for r in result if r is not None) >= len(segs) * 0.8:
-            out = [r if r is not None else s["src"] for r, s in zip(result, segs)]
-            return fix_leaks(segs, out, system, dialect or DIALECT, llm)
-    if strict:
-        raise RuntimeError("ترجمة الخلفية ما ضبطت")
-    return [s["src"] for s in segs]   # آخر حل: النص الأصلي بدل ما يضيع
+        if result and sum(1 for r in result if r is not None) >= len(segs) * 0.85:
+            missing = [i for i, r in enumerate(result) if r is None]
+            if missing:   # الناقص نترجمه لحاله بدل ما يطلع إنجليزي
+                sub = [segs[i] for i in missing]
+                try:
+                    again = parse_translation(call_llm(system, "ترجم هذي الجمل:\n" + json.dumps(
+                        {"الجمل": [{"i": k, "t": s["src"]} for k, s in enumerate(sub)]}, ensure_ascii=False)), len(sub)) or []
+                except Exception:  # noqa: BLE001
+                    again = []
+                for k, i in enumerate(missing):
+                    result[i] = again[k] if k < len(again) and again[k] is not None else segs[i]["src"]
+            return fix_leaks(segs, result, system)
+    return [s["src"] for s in segs]
 
 
-# ───────────────────────── إرسال التقدم لـ Cloudflare ─────────────────────────
-class UserError(Exception):
-    pass
-
-
-def report(**payload):
-    """يرسل حالة المهمة (والجمل الجديدة) للـ Worker."""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    for attempt in range(5):
-        req = urllib.request.Request(
-            f"{CALLBACK}/api/ingest/{JOB_ID}", data=body, method="POST",
-            headers={"Content-Type": "application/json", "X-Ingest-Secret": INGEST_SECRET,
-                     "User-Agent": "movie-translator-pipeline"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                r.read()
-                return
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403, 404):
-                raise RuntimeError(f"Cloudflare رفض التحديث (HTTP {e.code}) — تأكد إن INGEST_SECRET نفسه في الجهتين.")
-        except (urllib.error.URLError, TimeoutError):
-            pass
-        time.sleep(3 * (attempt + 1))
-    raise RuntimeError("ما قدرت أوصل لـ Cloudflare.")
-
-
+# ───────────────────────── تشغيل المهمة ─────────────────────────
 def validate_inputs():
     if not re.fullmatch(r"[a-f0-9]{12}", JOB_ID):
         sys.exit("JOB_ID غير صالح")
-    # يوتيوب (١١ حرف)، تيك توك tt_، انستا ig_، ملف من الجوال up_ (نفس اللي يقبله Cloudflare)
-    if not MEDIA_ID_RE.match(VIDEO_ID):
+    if not re.fullmatch(r"(?:[A-Za-z0-9_-]{11}|wb_[A-Za-z0-9]{20}|up_[A-Za-z0-9]{20})", VIDEO_ID):
         sys.exit("VIDEO_ID غير صالح")
-    if MEDIA_URL and not re.match(r"^https://", MEDIA_URL):
+    if MEDIA_URL and not re.match(r"^https?://", MEDIA_URL):
         sys.exit("MEDIA_URL غير صالح")
-    if SOURCE not in SOURCE_LANGS or DIALECT not in DIALECTS:
-        sys.exit("اللغة أو اللهجة غير صحيحة")
     u = urlparse(CALLBACK)
     if u.scheme != "https" or not u.hostname or u.path not in ("", "/"):
         sys.exit("CALLBACK غير صالح")
@@ -640,154 +678,40 @@ def validate_inputs():
         sys.exit("INGEST_SECRET ناقص")
     if not GROQ_API_KEY:
         raise UserError("فيه مشكلة في إعدادات الأداة 🛠️ (مفتاح الصوت)")
-    if not (GEMINI_API_KEY or ANTHROPIC_API_KEY):
-        print("ℹ️  ما فيه GEMINI_API_KEY — الترجمة بتكون عن طريق Groq (جودة اللهجات أقل).")
-
-
-# ───────────────────────── تشغيل المهمة كاملة ─────────────────────────
-def fetch_uploaded(url, workdir: Path):
-    """ينزّل الملف المرفوع من Cloudflare ويطلع صوته (أخف للتفريغ)."""
-    src = workdir / "upload.bin"
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=600) as r, open(src, "wb") as f:
-        while True:
-            b = r.read(1 << 20)
-            if not b:
-                break
-            f.write(b)
-    out = workdir / "audio.m4a"
-    run = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
-                          "-c:a", "aac", "-b:a", "48k", str(out)], capture_output=True, text=True)
-    if run.returncode != 0 or not out.exists():
-        raise UserError("ما قدرنا نقرا صوت الملف 😕 جرّب ملف ثاني (mp4 أو mov أو m4a)")
-    src.unlink(missing_ok=True)
-    pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(out)],
-                        capture_output=True, text=True)
-    try:
-        duration = float(pr.stdout.strip())
-    except ValueError:
-        duration = 0
-    return out, "", duration
-
-
-def upload_media(path: Path):
-    """يرفع المقطع (تيك توك/انستا) لـ Cloudflare عشان يشتغل بمشغّلنا."""
-    data = path.read_bytes()
-    if len(data) > 95 * 1024 * 1024:
-        raise UserError("المقطع كبير مرة 😅")
-    req = urllib.request.Request(f"{CALLBACK}/api/media/{JOB_ID}", data=data, method="PUT",
-                                 headers={"X-Ingest-Secret": INGEST_SECRET, "User-Agent": UA, "Content-Type": "video/mp4"})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        r.read()
-
-
-def post_dialect(dialect, segs):
-    body = json.dumps({"segments": segs}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(f"{CALLBACK}/api/subs/{JOB_ID}/{dialect}", data=body, method="POST",
-                                 headers={"X-Ingest-Secret": INGEST_SECRET, "User-Agent": UA, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        r.read()
-
-
-def background_dialects(all_segs, title, have):
-    """بعد ما تجهز لهجتك: نترجم باقي اللهجات وانت تتفرج، عشان التبديل يصير فوري.
-    نستخدم Gemini بس هنا، عشان ما ناكل من حد Groq اللي نحتاجه للأفلام الجديدة."""
-    if not GEMINI_API_KEY or not all_segs:
-        return
-    todo = [d for d in BG_ORDER if d != DIALECT and d not in (have or [])]
-    src = [{"start": x["start"], "end": x["end"], "src": x["src"]} for x in all_segs]
-    for d in todo:
-        system = build_system_prompt(d, title)
-        batches = [src[i: i + TRANSLATE_BATCH] for i in range(0, len(src), TRANSLATE_BATCH)]
-        try:
-            with ThreadPoolExecutor(3) as pool:
-                futs = [pool.submit(translate_batch, b, system, [x["src"] for x in batches[i - 1][-3:]] if i else [], call_gemini, True, d)
-                        for i, b in enumerate(batches)]
-                out = []
-                for b, f in zip(batches, futs):
-                    out += [dict(x, ar=ar) for x, ar in zip(b, f.result())]
-            post_dialect(d, out)
-            print(f"✓ لهجة {d} جاهزة في الخلفية")
-        except Exception as e:  # noqa: BLE001
-            print(f"::warning::وقفنا ترجمة اللهجات الإضافية عند {d}: {str(e)[:200]}")
-            return
-
-
-def fetch_source():
-    req = urllib.request.Request(f"{CALLBACK}/api/source/{JOB_ID}",
-                                 headers={"X-Ingest-Secret": INGEST_SECRET, "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
-def run_reuse():
-    """تبديل لهجة: الكلام الأصلي وتوقيته جاهزين، نترجم بس (بدون سحب أو سماع الصوت)."""
-    report(status="running", stage="نترجم بلهجتك الجديدة ⚡", progress=0.05)
-    data = fetch_source()
-    title, duration, segs = data.get("title", ""), data.get("duration", 0), data.get("segments") or []
-    report(title=title, duration=duration, aspect=data.get("aspect") or 0)
-    system = build_system_prompt(DIALECT, title)
-    groups = {}
-    for sg in segs:
-        groups.setdefault(int(sg["start"] // CHUNK_SECONDS), []).append(dict(sg))
-    keys = sorted(groups)
-    total = max(1, len(keys))
-    context, pool = [], ThreadPoolExecutor(TRANSLATE_WORKERS)
-    for n, k in enumerate(keys, 1):
-        part = groups[k]
-        batches = [part[i: i + TRANSLATE_BATCH] for i in range(0, len(part), TRANSLATE_BATCH)]
-        futures = []
-        for bi, batch in enumerate(batches):
-            ctx = context if bi == 0 else [x["src"] for x in batches[bi - 1][-3:]]
-            futures.append(pool.submit(translate_batch, batch, system, ctx))
-        for batch, fut in zip(batches, futures):
-            for x, ar in zip(batch, fut.result()):
-                x["ar"] = ar
-        context = [x["src"] for x in part[-3:]]
-        report(
-            append=part,
-            stage=("أول جزء جاهز! 🍿 والباقي يكمل وانت تتفرج" if n == 1 and total > 1 else f"نترجم الباقي ☕ ({n} من {total})"),
-            progress=round(0.05 + 0.93 * n / total, 3),
-            ready_until=(k + 1) * CHUNK_SECONDS if n < total else 10**9,
-        )
-    pool.shutdown()
-    report(status="done", stage="الفلم كله جاهز ✓ استمتع 🎬", progress=1.0, ready_until=10**9)
 
 
 def run():
-    if REUSE:
-        return run_reuse()
     workdir = Path(tempfile.mkdtemp(prefix="mt_"))
-    report(status="running", stage="نسحب صوت الفلم 🎧", progress=0.03)
+    stop = threading.Event()
+    threading.Thread(target=heartbeat, args=(stop,), daemon=True).start()
+    report(status="running", stage="نسحب الفيديو 🎧", progress=0.03)
+    media_state, media_thread = {}, None
 
-    # ١) نسحب الصوت بس (بدون فيديو) — سريع حتى لفلم ساعتين
-    if "/media/up_" in MEDIA_URL:   # ملف رفعه المستخدم من جواله: موجود عندنا، نسحب صوته بس
-        audio, title, duration = fetch_uploaded(MEDIA_URL, workdir)
-    elif MEDIA_URL:   # مقطع تيك توك/انستا: نسحب المقطع نفسه (صغير) ونشغّله بمشغّلنا
-        audio, title, duration = download_audio(
-            VIDEO_ID, workdir, stem="clip", url=MEDIA_URL, max_seconds=600,
-            fmt="best[ext=mp4][height<=720]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/best[height<=720]/best")
-        report(stage="نجهّز المقطع للعرض 📱", progress=0.05)
-        upload_media(audio)
+    if not MEDIA_URL:   # يوتيوب يشتغل بمشغّل يوتيوب: نسحب الصوت بس
+        audio, info = ydl_download(f"https://www.youtube.com/watch?v={VIDEO_ID}", workdir, "audio", "bestaudio/best")
     else:
-        audio, title, duration = download_audio(VIDEO_ID, workdir, stem="audio")
-    total = max(1, -(-int(duration or CHUNK_SECONDS) // CHUNK_SECONDS))
-    report(title=title, duration=duration, aspect=_ROUTE.get("aspect") or 0, stage="نسمع أول ١٠ دقايق ونترجمها ✍️", progress=0.06)
+        # أي موقع: الفيديو بجودة تناسب الجوال (أخف وأسرع)، والصوت منه
+        fmt = ("bv*[vcodec^=avc1][height<=480]+ba[acodec^=mp4a]/b[vcodec^=avc1][height<=480]/"
+               "bv*[height<=480]+ba/b[height<=480]/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b")
+        video, info = ydl_download(MEDIA_URL, workdir, "video", fmt)
+        audio = video
+        media_thread = threading.Thread(target=hls_worker, args=(video, workdir, media_state), daemon=True)
+        media_thread.start()
 
-    system = build_system_prompt(DIALECT, title)
-    lang = SOURCE_LANGS[SOURCE]["code"]
-    chunk_q: queue.Queue = queue.Queue()   # قطع الصوت الجاهزة
-    seg_q: queue.Queue = queue.Queue()     # الجمل المفرّغة الجاهزة للترجمة
+    title = (info or {}).get("title") or ""
+    duration = (info or {}).get("duration") or duration_of(audio)
+    w, h = (info or {}).get("width") or 0, (info or {}).get("height") or 0
+    total = 1 + max(0, -(-int(max(0, (duration or 0) - FIRST_CHUNK)) // CHUNK_SECONDS))
+    report(title=title, duration=duration, aspect=round(w / h, 4) if w and h else 0,
+           stage="نسمع أول دقيقتين ونترجمها ✍️", progress=0.06)
 
-    # ٢) أول ١٠ دقائق تتجهز على طول، والباقي يتقطّع وانت تتفرج
-    def downloader():
+    system = build_system_prompt(title)
+    chunk_q: queue.Queue = queue.Queue()
+    seg_q: queue.Queue = queue.Queue()
+
+    def chunker():
         try:
-            first = split_first(audio, workdir)
-            if first:
-                chunk_q.put(first)
-            rest = split_audio(audio, workdir, "chunks")
-            for ch in (rest[1:] if first else rest):
-                chunk_q.put(ch)
+            make_chunks(audio, workdir, chunk_q)
         except Exception as e:  # noqa: BLE001
             chunk_q.put(e)
         chunk_q.put(None)
@@ -801,17 +725,15 @@ def run():
                 if isinstance(ch, Exception):
                     raise ch
                 path, start, end = ch
-                seg_q.put(("ok", (split_long_segments(transcribe_chunk(path, start, lang)), end)))
+                seg_q.put(("ok", (transcribe_chunk(path, start), end)))
         except Exception as e:  # noqa: BLE001
             seg_q.put(("err", e))
         seg_q.put(("done", None))
 
-    threading.Thread(target=downloader, daemon=True).start()
+    threading.Thread(target=chunker, daemon=True).start()
     threading.Thread(target=transcriber, daemon=True).start()
 
-    # ٣) الترجمة تمشي ورا التفريغ قطعة قطعة
-    done_chunks, context, pool, pending = 0, [], ThreadPoolExecutor(TRANSLATE_WORKERS), None
-    all_segs = []
+    done, context, pool = 0, [], ThreadPoolExecutor(TRANSLATE_WORKERS)
     while True:
         kind, val = seg_q.get()
         if kind == "err":
@@ -822,41 +744,53 @@ def run():
         batches = [segs[i: i + TRANSLATE_BATCH] for i in range(0, len(segs), TRANSLATE_BATCH)]
         futures = []
         for bi, batch in enumerate(batches):
-            ctx = context if bi == 0 else [s["src"] for s in batches[bi - 1][-3:]]
-            futures.append(pool.submit(translate_batch, batch, system, ctx))
+            ctx = context if bi == 0 else [s["src"] for s in batches[bi - 1][-4:]]
+            after = [s["src"] for s in batches[bi + 1][:2]] if bi + 1 < len(batches) else []
+            futures.append(pool.submit(translate_batch, batch, system, ctx, after))
         for batch, fut in zip(batches, futures):
             for s, ar in zip(batch, fut.result()):
                 s["ar"] = ar
         if segs:
-            context = [s["src"] for s in segs[-3:]]
-        all_segs += segs
-        done_chunks += 1
-        report(
-            append=segs,
-            stage=("أول جزء جاهز! تقدر تبدأ 🍿 والباقي يكمل وانت تتفرج" if done_chunks == 1 and total > 1 else f"نترجم الباقي ☕ ({done_chunks} من {total})"),
-            progress=round(0.06 + 0.92 * min(done_chunks, total) / total, 3),
-            ready_until=chunk_end,
-        )
+            context = [s["src"] for s in segs[-4:]]
+        done += 1
+        report(append=segs,
+               stage=("أول جزء جاهز! تقدر تبدأ 🍿 والباقي يكمل وانت تتفرج" if done == 1 and total > 1 else f"نترجم الباقي ☕ ({done} من {total})"),
+               progress=round(0.06 + 0.92 * min(done, total) / total, 3), ready_until=chunk_end)
     pool.shutdown()
-    report(status="done", stage="الفلم كله جاهز ✓ استمتع 🎬", progress=1.0, ready_until=10**9)
 
+    if media_thread:
+        if media_thread.is_alive():
+            report(stage="الترجمة جاهزة ✓ نكمل تجهيز الفيديو 🎬")
+        media_thread.join()
+        if media_state.get("error") and not media_state.get("ready"):
+            raise UserError("ترجمنا الكلام بس ما قدرنا نجهّز الفيديو للتشغيل 😕 جرّب مرة ثانية")
+    note = " (بعض الأجزاء بدون ترجمة: خلص الحد المجاني اليوم)" if _quota_note["hit"] else ""
+    report(status="done", stage="كله جاهز ✓ استمتع 🎬" + note, progress=1.0, ready_until=10**9)
+    stop.set()
 
 
 def friendly_error(e):
     msg = str(e)
     if isinstance(e, UserError):
         return msg
-    if "Sign in to confirm" in msg or "not a bot" in msg:
-        return "يوتيوب ما رضى يعطينا هالفلم الحين 😕 جرّب بعد شوي أو جرّب فلم ثاني"
-    if "Private video" in msg or "Video unavailable" in msg:
-        return "هالفلم خاص أو محذوف من يوتيوب 🚫"
-    return "صار شي غلط وحنا نجهّز الفلم 😕 جرّب مرة ثانية"
+    low = msg.lower()
+    if "drm" in low:
+        return "هالموقع محمي ضد التحميل 🔒 ما نقدر نترجمه"
+    if "unsupported url" in low or "no video formats" in low or "unable to extract" in low:
+        return "ما لقينا فيديو في هالرابط 🤔 تأكد إنه رابط صفحة الفيديو نفسه"
+    if "sign in" in low or "login" in low or "log in" in low or "not a bot" in low or "cookies" in low:
+        return "هالفيديو يحتاج تسجيل دخول أو الموقع منعنا الحين 😕 جرّب بعد شوي أو فيديو ثاني"
+    if "private" in low or "unavailable" in low or "removed" in low or "404" in low:
+        return "الفيديو خاص أو محذوف 🚫"
+    if "geo" in low or "country" in low:
+        return "الفيديو مقفول على دول معيّنة 🌍"
+    return "صار شي غلط وحنا نجهّز الفيديو 😕 جرّب مرة ثانية"
 
 
 def main():
     try:
         validate_inputs()
-    except SystemExit as e:   # نعلم التطبيق بدل ما تعلق المهمة، ويطلع السبب في GitHub
+    except SystemExit as e:
         print(f"::error::validate: {e}")
         try:
             report(status="error", error="صار خطأ في الطلب 🛠️ جرّب مرة ثانية")
