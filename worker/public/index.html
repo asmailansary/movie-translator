@@ -92,7 +92,7 @@ h2{font-size:17px;margin:26px 2px 12px;display:flex;align-items:center;gap:6px}
 .flash{position:absolute;top:50%;z-index:6;transform:translateY(-50%);background:#0008;color:#fff;border-radius:40px;padding:10px 16px;font-size:15px;pointer-events:none;animation:fl .6s forwards}
 @keyframes fl{0%{opacity:1}100%{opacity:0}}
 select.lang{width:100%;margin-top:10px;background:var(--surface2);border:1px solid var(--line);border-radius:14px;padding:12px;font-size:15px;color:var(--text);-webkit-appearance:none;appearance:none}
-.sheet{position:absolute;inset:0;z-index:8;background:#0008;display:flex;align-items:flex-end}
+.sheet{position:fixed;inset:0;z-index:60;background:#0008;display:flex;align-items:flex-end}
 .sheet .pn{width:100%;background:var(--surface);border-radius:18px 18px 0 0;padding:16px 16px max(18px,env(safe-area-inset-bottom));color:var(--text)}
 .sheet h3{margin:0;font-size:16px}
 .sheet .pn{max-height:100%;overflow-y:auto;-webkit-overflow-scrolling:touch}
