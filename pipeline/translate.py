@@ -160,6 +160,8 @@ def post(url, headers, body: bytes, timeout=300, service="", tries=4):
             raise RuntimeError(last)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             last = str(e)
+            if tries <= 2 and "timed out" in last:   # الترجمة: موديل بطيء؟ نروح للي بعده بدل ما ننتظره مرة ثانية
+                break
             time.sleep(3 * (attempt + 1))
     raise RuntimeError(f"فشل الاتصال: {last}")
 
@@ -809,7 +811,8 @@ _no_think = set()
 def call_gemini(model, system, user_text):
     cfg = {"temperature": 0.3, "responseMimeType": "application/json", "maxOutputTokens": 12000}
     if model not in _no_think and "2.0" not in model:
-        cfg["thinkingConfig"] = {"thinkingBudget": 1024}   # تفكير قصير: نفس الدقة تقريباً وأسرع بكثير
+        # تفكير قصير: نفس الدقة تقريباً وأسرع بكثير (الموديلات الجديدة تفكر كثير لو تركناها)
+        cfg["thinkingConfig"] = {"thinkingBudget": 1024} if "2.5" in model else {"thinkingLevel": "low"}
     body = json.dumps({
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
@@ -820,7 +823,7 @@ def call_gemini(model, system, user_text):
         # موديل زحمة (503)؟ ما ننتظره كثير: نروح للي بعده على طول
         data = post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, body, service="Gemini",
-                    timeout=120, tries=2)
+                    timeout=75, tries=2)
     except RuntimeError as e:
         if "thinking" in str(e).lower() and model not in _no_think:
             _no_think.add(model)
