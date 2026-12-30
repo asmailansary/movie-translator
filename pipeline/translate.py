@@ -48,6 +48,7 @@ HALLUCINATIONS = re.compile(r"^(thanks? (you )?for watching|thank you\.?|please 
                             r"see you (in the )?next (time|video)|bye\.?|you|\.+|♪+|music|\[music\]|\(music\)|subtitles? by.*|"
                             r"amara\.org.*|transcri(bed|ption) by.*|untertitel.*|sous-titr.*|merci d.avoir regard.*|vielen dank fürs zuschauen.*)$", re.I)
 
+T0 = time.time()
 UA = "fahhimni/2.0 (+https://github.com/asmailansary/movie-translator)"
 
 FIRST_CHUNK = 120            # أول قطعة دقيقتين بس: الترجمة تبدأ بسرعة
@@ -150,6 +151,8 @@ _last_report = {"t": time.time()}
 
 
 def report(**payload):
+    if "append" in payload or payload.get("media_ready"):
+        print(f"⏱ {time.time() - T0:.0f}s:", payload.get("stage") or ("media_ready" if payload.get("media_ready") else ""))
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     with _report_lock:
         for attempt in range(5):
@@ -201,7 +204,7 @@ def put_file(path_url, data: bytes, ctype):
 _ROUTE = {"proxy": None}
 
 
-def ydl_download(url, workdir: Path, stem, fmt):
+def ydl_download(url, workdir: Path, stem, fmt, download=True):
     """يسحب من أي موقع. يجرب عن طريق WARP وبعدها مباشرة، ومشغّلات يوتيوب البديلة."""
     import yt_dlp
 
@@ -217,7 +220,8 @@ def ydl_download(url, workdir: Path, stem, fmt):
     # مباشرة أول (أسرع)، وبعدها عن طريق WARP لو الموقع منعنا
     routes = [_ROUTE["proxy"]] if _ROUTE["proxy"] is not None else list(dict.fromkeys(["", os.environ.get("YTDLP_PROXY", "").strip()]))
     is_yt = "youtube.com" in url or "youtu.be" in url
-    clients = [None, ["tv", "web_embedded"], ["mweb", "web_safari"]] if is_yt else [None]
+    # "generic" = لو قارئ الموقع الخاص فشل، نقرا الصفحة نفسها ونطلع الفيديو منها
+    clients = [None, ["tv", "web_embedded"], ["mweb", "web_safari"]] if is_yt else [None, "generic"]
     last = None
     for client in clients:
         for proxy in routes:
@@ -226,7 +230,9 @@ def ydl_download(url, workdir: Path, stem, fmt):
                 if not wait_warp():
                     continue
                 o["proxy"] = proxy
-            if client:
+            if client == "generic":
+                o["force_generic_extractor"] = True
+            elif client:
                 o["extractor_args"] = {"youtube": {"player_client": client}}
             try:
                 with yt_dlp.YoutubeDL(o) as ydl:
@@ -238,9 +244,14 @@ def ydl_download(url, workdir: Path, stem, fmt):
                     dur = info.get("duration") or 0
                     if dur and dur > MAX_MINUTES * 60:
                         raise UserError(f"الفيديو طويل مرة 😅 أطول من {MAX_MINUTES // 60} ساعات")
+                    if not download:
+                        if not info.get("url") and not info.get("requested_formats"):
+                            raise RuntimeError("ما فيه رابط مباشر")
+                        info["_proxy"] = proxy
+                        return None, info
                     ydl.process_ie_result(info, download=True)
                 _ROUTE["proxy"] = proxy
-                print("✓", stem, "عن طريق WARP" if proxy else "مباشرة", client or "")
+                print("✓", stem, "عن طريق WARP" if proxy else "مباشرة", client or "", f"{time.time() - T0:.0f}s")
                 files = [p for p in workdir.glob(f"{stem}.*") if p.suffix not in (".part", ".ytdl", ".txt")]
                 if not files:
                     raise RuntimeError("ما نزل ملف")
@@ -249,7 +260,7 @@ def ydl_download(url, workdir: Path, stem, fmt):
                 raise
             except Exception as e:  # noqa: BLE001
                 msg = str(e).replace("\n", " ")[:300]
-                print(f"::warning::download {stem} {'warp' if proxy else 'direct'}{'/' + client[0] if client else ''}: {msg}")
+                print(f"::warning::download {stem} {'warp' if proxy else 'direct'}/{client if isinstance(client, str) else (client or [''])[0]}: {msg}")
                 last = e
                 for p in workdir.glob(f"{stem}.*"):
                     p.unlink(missing_ok=True)
@@ -293,17 +304,47 @@ def duration_of(path: Path) -> float:
         return 0.0
 
 
-def make_chunks(audio: Path, workdir: Path, out_q: queue.Queue):
-    """أول دقيقتين على طول، وبعدها قطع ١٠ دقايق."""
+def stream_first_chunk(info, workdir: Path):
+    """أول دقيقتين نسحبها مباشرة من رابط الصوت بدون ما ننتظر الملف كامل (أسرع بداية)."""
+    if info.get("_proxy"):
+        return None
+    f = info
+    if not f.get("url"):
+        fs = info.get("requested_formats") or []
+        f = next((x for x in fs if x.get("acodec") not in (None, "none")), fs[0] if fs else {})
+    url = f.get("url")
+    if not url or not url.startswith("http"):
+        return None
+    hdrs = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or info.get("http_headers") or {}).items())
+    out = workdir / "c000.mp3"
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-rw_timeout", "20000000"]
+    if hdrs:
+        cmd += ["-headers", hdrs]
+    cmd += ["-i", url, "-t", str(FIRST_CHUNK), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(out)]
+    try:
+        r = subprocess.run(cmd, timeout=120)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
+        return None
+    d = duration_of(out)
+    print(f"✓ أول دقيقتين مباشرة ({d:.0f}s) بعد {time.time() - T0:.0f}s")
+    return (out, 0.0, d) if d > 1 else None
+
+
+def make_chunks(audio: Path, workdir: Path, out_q: queue.Queue, start=0.0):
+    """أول دقيقتين على طول (لو ما جت مباشرة)، وبعدها قطع ١٠ دقايق."""
     total = duration_of(audio)
-    first = workdir / "c000.mp3"
-    if not to_audio(audio, first, length=FIRST_CHUNK):
-        raise UserError("ما قدرنا نقرا صوت الفيديو 😕")
-    d0 = duration_of(first)
-    out_q.put((first, 0.0, d0))
-    if d0 < FIRST_CHUNK - 1:
-        return
-    start, n = float(FIRST_CHUNK), 1
+    if start < 1:
+        first = workdir / "c000.mp3"
+        if not to_audio(audio, first, length=FIRST_CHUNK):
+            raise UserError("ما قدرنا نقرا صوت الفيديو 😕")
+        d0 = duration_of(first)
+        out_q.put((first, 0.0, d0))
+        if d0 < FIRST_CHUNK - 1:
+            return
+        start = float(FIRST_CHUNK)
+    n = 1
     while total == 0 or start < total - 0.5:
         p = workdir / f"c{n:03d}.mp3"
         if not to_audio(audio, p, start=start, length=CHUNK_SECONDS):
@@ -443,7 +484,8 @@ def build_lines(segments, words):
         text = (seg.get("text") or "").strip()
         nsp, alp, cr = float(seg.get("no_speech_prob") or 0), float(seg.get("avg_logprob") or 0), float(seg.get("compression_ratio") or 0)
         junk = (nsp > 0.85 or (nsp > 0.5 and alp < -0.7) or alp < -1.25 or cr > 2.6
-                or HALLUCINATIONS.match(re.sub(r"[\s!.,…]+$", "", text).strip()))
+                or HALLUCINATIONS.match(re.sub(r"[\s!.,…]+$", "", text).strip())
+                or re.search(r"©|www\.|\.com\b|subtitle|caption", text, re.I))
         if not text or junk:   # صمت أو موسيقى أو كلام مخترع: ما نعرضه
             while wi < len(words) and (words[wi]["s"] + words[wi]["e"]) / 2 <= float(seg["end"]):
                 wi += 1
@@ -464,9 +506,18 @@ def build_lines(segments, words):
                 chars = sum(len(x["w"]) + 1 for x in cur) + len(w["w"])
                 gap = w["s"] - cur[-1]["e"]
                 ends = cur[-1]["w"][-1:] in ".?!…" and len(cur) >= 2
-                if dur > MAX_LINE_SECONDS or chars > MAX_LINE_CHARS or gap > PAUSE_BREAK or ends:
+                if gap > PAUSE_BREAK or ends:
                     lines.append(_line(cur))
                     cur = []
+                elif dur > MAX_LINE_SECONDS or chars > MAX_LINE_CHARS:
+                    # السطر طويل: نقطعه عند آخر فاصلة أو نقطة عشان الجملة ما تنقسم بالنص
+                    k = max((i for i in range(1, len(cur)) if cur[i - 1]["w"][-1:] in ",.?!;:…"), default=0)
+                    if k and k >= len(cur) // 3:
+                        lines.append(_line(cur[:k]))
+                        cur = cur[k:]
+                    else:
+                        lines.append(_line(cur))
+                        cur = []
             cur.append(w)
         if cur:
             lines.append(_line(cur))
@@ -719,14 +770,32 @@ def run():
     report(status="running", stage="نسحب الفيديو 🎧", progress=0.03)
     media_state, media_thread = {}, None
 
-    if not MEDIA_URL:   # يوتيوب يشتغل بمشغّل يوتيوب: نسحب الصوت بس
-        audio, info = ydl_download(f"https://www.youtube.com/watch?v={VIDEO_ID}", workdir, "audio", "bestaudio/best")
-    else:
-        # أي موقع: الفيديو بجودة تناسب الجوال (أخف وأسرع)، والصوت منه
+    url = MEDIA_URL or f"https://www.youtube.com/watch?v={VIDEO_ID}"
+    audio_fmt = "bestaudio/best" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
+    st, audio_ready = {}, threading.Event()
+    for d in ("a", "q", "v"):
+        (workdir / d).mkdir()
+
+    def quick():   # أول دقيقتين مباشرة من الرابط
+        try:
+            _, info0 = ydl_download(url, workdir / "q", "probe", audio_fmt, download=False)
+            st.setdefault("info", info0)
+            st["quick"] = stream_first_chunk(info0, workdir / "q")
+        except Exception as e:  # noqa: BLE001
+            print("::warning::البداية السريعة ما ضبطت:", str(e)[:200])
+
+    def get_audio():
+        try:
+            st["audio"], info = ydl_download(url, workdir / "a", "audio", audio_fmt)
+            st["info"] = info
+        except Exception as e:  # noqa: BLE001
+            st["aerr"] = e
+        audio_ready.set()
+
+    vres = {}
+    if MEDIA_URL:   # أي موقع: الفيديو بجودة تناسب الجوال، يتقطع ويترفع بالتوازي
         fmt = ("bv*[vcodec^=avc1][height<=480]+ba[acodec^=mp4a]/b[vcodec^=avc1][height<=480]/"
                "bv*[height<=480]+ba/b[height<=480]/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b")
-        # الصوت ينزل لحاله بالتوازي (أخف وأسرع) عشان الترجمة تبدأ بدري، والفيديو يكمل وراه
-        vres = {}
 
         def get_video():
             try:
@@ -735,24 +804,27 @@ def run():
             except Exception as e:  # noqa: BLE001
                 vres["err"] = e
                 media_state["error"] = e
-        (workdir / "v").mkdir()
-        (workdir / "a").mkdir()
         media_thread = threading.Thread(target=get_video, daemon=True)
         media_thread.start()
-        try:
-            audio, info = ydl_download(MEDIA_URL, workdir / "a", "audio", "ba[acodec!=none]/ba/b[height<=360]/wa/w")
-        except UserError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            print("::warning::الصوت لحاله ما نزل، ننتظر الفيديو:", str(e)[:200])
-            media_thread.join()
-            if "err" in vres:
-                raise vres["err"]
-            audio, info = vres["v"]
+    qt = threading.Thread(target=quick, daemon=True)
+    qt.start()
+    threading.Thread(target=get_audio, daemon=True).start()
 
-    title = (info or {}).get("title") or ""
-    duration = (info or {}).get("duration") or duration_of(audio)
-    w, h = (info or {}).get("width") or 0, (info or {}).get("height") or 0
+    # العنوان والمدة أول ما يوصلنا أي شي
+    while "info" not in st and not audio_ready.is_set():
+        time.sleep(0.5)
+    if "aerr" in st and "info" not in st:
+        if not MEDIA_URL:
+            raise st["aerr"]
+        media_thread.join()
+        if "err" in vres:
+            raise vres["err"]
+        st["audio"], st["info"] = vres["v"]
+        st.pop("aerr", None)
+    info = st.get("info") or {}
+    title = info.get("title") or ""
+    duration = info.get("duration") or 0
+    w, h = info.get("width") or 0, info.get("height") or 0
     total = 1 + max(0, -(-int(max(0, (duration or 0) - FIRST_CHUNK)) // CHUNK_SECONDS))
     report(title=title, duration=duration, aspect=round(w / h, 4) if w and h else 0,
            stage="نسمع أول دقيقتين ونترجمها ✍️", progress=0.06)
@@ -763,10 +835,25 @@ def run():
 
     def chunker():
         try:
-            make_chunks(audio, workdir, chunk_q)
+            qt.join(timeout=150)
+            first = st.get("quick")
+            if first:
+                chunk_q.put(first)
+            audio_ready.wait()
+            if "aerr" in st:   # الصوت لحاله ما نزل: نستخدم الفيديو
+                if not MEDIA_URL:
+                    raise st["aerr"]
+                media_thread.join()
+                if "err" in vres:
+                    raise vres["err"]
+                st["audio"] = vres["v"][0]
+            if first and first[2] < FIRST_CHUNK - 1:
+                return
+            make_chunks(st["audio"], workdir, chunk_q, start=FIRST_CHUNK if first else 0)
         except Exception as e:  # noqa: BLE001
             chunk_q.put(e)
-        chunk_q.put(None)
+        finally:
+            chunk_q.put(None)
 
     def transcriber():
         try:
