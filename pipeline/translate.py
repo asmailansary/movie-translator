@@ -976,7 +976,7 @@ def run():
 
     url = MEDIA_URL or f"https://www.youtube.com/watch?v={VIDEO_ID}"
     # للكلام يكفي صوت خفيف (أسرع تحميل بكثير)
-    audio_fmt = "ba[abr<=96][format_note*=original]/139/249/250/ba[abr<=96]/ba/b" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
+    audio_fmt = "ba[abr<=96][format_note*=original]/139/249/250/ba[abr<=96]/ba/wa/b[height<=360]/w" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
     st, audio_ready = {}, threading.Event()
     for d in ("a", "q", "v"):
         (workdir / d).mkdir()
