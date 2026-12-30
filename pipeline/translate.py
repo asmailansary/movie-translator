@@ -644,12 +644,40 @@ def build_lines(segments, words):
         if cur:
             lines.append(_line(cur))
     lines.sort(key=lambda l: l["start"])
+    lines = _tidy(lines)
     for i, l in enumerate(lines):
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else l["end"] + 5
         if l["end"] - l["start"] < MIN_SHOW:
             l["end"] = min(l["start"] + MIN_SHOW, nxt - 0.05)
         l["end"] = max(l["end"], l["start"] + 0.3)
     return lines
+
+
+def _tidy(lines):
+    """نشيل التكرار (Whisper أحياناً يعيد أول أو آخر الجملة) ونلزق الكلمة اليتيمة بالسطر اللي بعدها."""
+    out = []
+    for l in lines:
+        if out and l["start"] - out[-1]["end"] < 1.0:
+            a, b = _norm(out[-1]["src"]), _norm(l["src"])
+            if a and b and (b.startswith(a) or b.endswith(a)):
+                l = {**l, "start": min(l["start"], out[-1]["start"])}
+                out.pop()
+            elif a and b and (a.startswith(b) or a.endswith(b)):
+                out[-1]["end"] = max(out[-1]["end"], l["end"])
+                continue
+        out.append(l)
+    res = []
+    i = 0
+    while i < len(out):
+        l = out[i]
+        nxt = out[i + 1] if i + 1 < len(out) else None
+        if (nxt and len(l["src"].split()) <= 2 and l["src"][-1:] not in ".?!…" and nxt["start"] - l["end"] < 1.2
+                and len(l["src"]) + len(nxt["src"]) < MAX_LINE_CHARS + 25):
+            out[i + 1] = {**nxt, "start": l["start"], "src": l["src"] + " " + nxt["src"]}
+        else:
+            res.append(l)
+        i += 1
+    return res
 
 
 def _line(ws):
