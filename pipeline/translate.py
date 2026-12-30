@@ -80,7 +80,7 @@ GROQ_LLMS = ["openai/gpt-oss-120b", "moonshotai/kimi-k2-instruct", "llama-3.3-70
 
 NAJDI = json.loads((Path(__file__).resolve().parent / "najdi.json").read_text(encoding="utf-8"))
 
-FUSHA_MARKERS = ["سوف", "لن", "لم", "ليس", "ليست", "لست", "لسنا", "ماذا", "لماذا", "هكذا", "الان", "جدا", "ذلك", "تلك",
+FUSHA_MARKERS = ["نحن", "سوف", "لن", "لم", "ليس", "ليست", "لست", "لسنا", "ماذا", "لماذا", "هكذا", "الان", "جدا", "ذلك", "تلك",
                  "هؤلاء", "اولئك", "الذي", "التي", "الذين", "ايضا", "حسنا", "انني", "لكنني", "ينبغي", "هل"]
 _TASHKEEL = re.compile(r"[\u064B-\u0652\u0640]")
 _SPLIT = re.compile(r"[^\u0621-\u064A\u06A4\u06AF\u0686]+")
@@ -102,7 +102,8 @@ def leaks(text):
         if _SA.match(w) and len(w) > 3 and not _SA_OK.match(w):
             out.append(w)
             break
-    out += [a for a in NAJDI.get("avoid", []) if _norm(a) in st]
+    st2 = st | {re.sub(r"^(?:وال|هال|ال|و|ب|ل|ف)", "", w) for w in ws}   # «هالبتاع» = «بتاع»
+    out += [a for a in NAJDI.get("avoid", []) if _norm(a) in st2]
     return list(dict.fromkeys(out))
 
 
@@ -560,7 +561,7 @@ PAUSE_BREAK = 0.9
 MIN_SHOW = 0.8
 
 
-def _norm(t):
+def _normw(t):
     return re.sub(r"[^\w]+", "", t.lower())
 
 
@@ -619,7 +620,7 @@ def build_lines(segments, words):
         if not text or junk:   # صمت أو موسيقى أو كلام مخترع: ما نعرضه
             continue
         # نستخدم الكلمات بس لو هي نفس نص المقطع بالضبط تقريباً
-        if sw and difflib.SequenceMatcher(None, _norm(" ".join(x["w"] for x in sw)), _norm(text)).ratio() < 0.92:
+        if sw and difflib.SequenceMatcher(None, _normw(" ".join(x["w"] for x in sw)), _normw(text)).ratio() < 0.92:
             sw = []
         if not sw:
             if len(text) <= MAX_LINE_CHARS and s1 - s0 <= MAX_LINE_SECONDS * 1.5:
@@ -664,7 +665,7 @@ def _tidy(lines):
     out = []
     for l in lines:
         if out and l["start"] - out[-1]["end"] < 1.0:
-            a, b = _norm(out[-1]["src"]), _norm(l["src"])
+            a, b = _normw(out[-1]["src"]), _normw(l["src"])
             if a and b and (b.startswith(a) or b.endswith(a)):
                 l = {**l, "start": min(l["start"], out[-1]["start"])}
                 out.pop()
@@ -673,7 +674,7 @@ def _tidy(lines):
                 continue
         if out and l["start"] - out[-1]["end"] < 1.0:   # كلمة مكررة على الحد بين سطرين
             pw, nw = out[-1]["src"].split(), l["src"].split()
-            if len(nw) > 1 and pw and _norm(pw[-1]) and _norm(pw[-1]) == _norm(nw[0]):
+            if len(nw) > 1 and pw and _normw(pw[-1]) and _normw(pw[-1]) == _normw(nw[0]):
                 l = {**l, "src": " ".join(nw[1:])}
         out.append(l)
     res = []
