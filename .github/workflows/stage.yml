@@ -1,0 +1,26 @@
+# لما يتغير كود الصفحة: نرفع الملفات لـ Cloudflare (R2) عشان تنشر من هناك
+name: stage
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: رفع الملفات
+        env:
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+          SITE: https://movie-translator.k7m2x99.workers.dev
+        run: |
+          set -e
+          for f in worker/src/index.js worker/public/index.html worker/public/sw.js worker/public/manifest.webmanifest worker/public/_headers; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -m 60 -X PUT --data-binary "@$f" -H "X-Ingest-Secret: $INGEST_SECRET" "$SITE/api/stage/$(basename $f)")
+            echo "$f → $code"; [ "$code" = "200" ]
+            sha256sum "$f"
+          done

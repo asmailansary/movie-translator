@@ -412,6 +412,13 @@ export default {
       // GitHub (بكلمة السر الخاصة)
       m = path.match(/^\/api\/ingest\/([a-f0-9]{12})$/);
       if (m && method === "POST") return ingest(request, env, m[1], ctx);
+      // GitHub يجهّز ملفات النسخة الجديدة هنا، والنشر نفسه يصير من حساب Cloudflare
+      m = path.match(/^\/api\/stage\/(index\.js|index\.html|sw\.js|manifest\.webmanifest|_headers)$/);
+      if (m && method === "PUT") {
+        if (!(await pipelineOk(request, env))) return json({ error: "unauthorized" }, 401);
+        await env.BUCKET.put(`deploy/${m[1]}`, request.body);
+        return json({ ok: true });
+      }
       m = path.match(/^\/api\/hls\/([a-f0-9]{12})\/([a-z0-9.]+)$/);
       if (m && method === "PUT") return ingestHls(request, env, m[1], m[2]);
 
