@@ -214,7 +214,8 @@ def ydl_download(url, workdir: Path, stem, fmt):
         cf = workdir / "cookies.txt"
         cf.write_text(YT_COOKIES)
         opts["cookiefile"] = str(cf)
-    routes = [_ROUTE["proxy"]] if _ROUTE["proxy"] is not None else list(dict.fromkeys([os.environ.get("YTDLP_PROXY", "").strip(), ""]))
+    # مباشرة أول (أسرع)، وبعدها عن طريق WARP لو الموقع منعنا
+    routes = [_ROUTE["proxy"]] if _ROUTE["proxy"] is not None else list(dict.fromkeys(["", os.environ.get("YTDLP_PROXY", "").strip()]))
     is_yt = "youtube.com" in url or "youtu.be" in url
     clients = [None, ["tv", "web_embedded"], ["mweb", "web_safari"]] if is_yt else [None]
     last = None
@@ -222,6 +223,8 @@ def ydl_download(url, workdir: Path, stem, fmt):
         for proxy in routes:
             o = dict(opts)
             if proxy:
+                if not wait_warp():
+                    continue
                 o["proxy"] = proxy
             if client:
                 o["extractor_args"] = {"youtube": {"player_client": client}}
@@ -251,6 +254,17 @@ def ydl_download(url, workdir: Path, stem, fmt):
                 for p in workdir.glob(f"{stem}.*"):
                     p.unlink(missing_ok=True)
     raise last
+
+
+def wait_warp(limit=75):
+    """ننتظر WARP (يشتغل بالخلفية) لين يجهز."""
+    t = time.time()
+    while time.time() - t < limit:
+        if os.path.exists("/tmp/warp_ok"):
+            return True
+        time.sleep(2)
+    print("::warning::WARP ما جهز")
+    return False
 
 
 def to_audio(src: Path, out: Path, start=None, length=None):
@@ -711,10 +725,30 @@ def run():
         # أي موقع: الفيديو بجودة تناسب الجوال (أخف وأسرع)، والصوت منه
         fmt = ("bv*[vcodec^=avc1][height<=480]+ba[acodec^=mp4a]/b[vcodec^=avc1][height<=480]/"
                "bv*[height<=480]+ba/b[height<=480]/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b")
-        video, info = ydl_download(MEDIA_URL, workdir, "video", fmt)
-        audio = video
-        media_thread = threading.Thread(target=hls_worker, args=(video, workdir, media_state), daemon=True)
+        # الصوت ينزل لحاله بالتوازي (أخف وأسرع) عشان الترجمة تبدأ بدري، والفيديو يكمل وراه
+        vres = {}
+
+        def get_video():
+            try:
+                vres["v"] = ydl_download(MEDIA_URL, workdir / "v", "video", fmt)
+                hls_worker(vres["v"][0], workdir, media_state)
+            except Exception as e:  # noqa: BLE001
+                vres["err"] = e
+                media_state["error"] = e
+        (workdir / "v").mkdir()
+        (workdir / "a").mkdir()
+        media_thread = threading.Thread(target=get_video, daemon=True)
         media_thread.start()
+        try:
+            audio, info = ydl_download(MEDIA_URL, workdir / "a", "audio", "ba[acodec!=none]/ba/b[height<=360]/wa/w")
+        except UserError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            print("::warning::الصوت لحاله ما نزل، ننتظر الفيديو:", str(e)[:200])
+            media_thread.join()
+            if "err" in vres:
+                raise vres["err"]
+            audio, info = vres["v"]
 
     title = (info or {}).get("title") or ""
     duration = (info or {}).get("duration") or duration_of(audio)

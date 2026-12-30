@@ -72,14 +72,14 @@ jobs:
         timeout-minutes: 5
         run: pip install -q -U "yt-dlp[default]" "urllib3[socks]"
 
-      # يوتيوب يمنع عناوين GitHub أحياناً؛ WARP يخلي طلبات يوتيوب تطلع من Cloudflare
-      # (wgcf + wireproxy: برامج جاهزة بدون apt، تشتغل في ثواني، ويمر منها يوتيوب بس)
-      - name: تشغيل Cloudflare WARP
-        timeout-minutes: 3
+      # بعض المواقع (ويوتيوب) تمنع عناوين GitHub؛ WARP يطلّع الطلبات من Cloudflare.
+      # يشتغل بالخلفية بدون ما يأخر البداية، والسكربت يجرب مباشرة أول ويستخدمه بس لو احتاجه.
+      - name: تشغيل Cloudflare WARP بالخلفية
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cat > /tmp/warp.sh <<'SH'
           set -e
           cd /tmp
           gh release download -R ViRb3/wgcf --pattern '*linux_amd64' -O wgcf --clobber
@@ -90,15 +90,15 @@ jobs:
           ./wgcf generate >/dev/null
           printf 'WGConfig = /tmp/wgcf-profile.conf\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n' > wp.conf
           nohup ./wireproxy -c wp.conf > wp.log 2>&1 &
-          for i in $(seq 1 20); do
+          for i in $(seq 1 90); do
             if curl -s -m 5 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
-              echo "YTDLP_PROXY=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
-              echo "::notice::WARP شغّال"
-              exit 0
+              touch /tmp/warp_ok; exit 0
             fi
             sleep 1
           done
-          echo "::warning::WARP ما اشتغل: $(tail -3 wp.log | tr '\n' ' ')"
+          SH
+          GH_TOKEN="$GH_TOKEN" nohup bash /tmp/warp.sh > /tmp/warp_setup.log 2>&1 &
+          echo "YTDLP_PROXY=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
 
       - name: تحميل وتفريغ وترجمة
         id: main
