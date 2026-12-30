@@ -134,10 +134,10 @@ def _parse_wait(text, headers):
     return ra or 20
 
 
-def post(url, headers, body: bytes, timeout=300, service=""):
+def post(url, headers, body: bytes, timeout=300, service="", tries=4):
     """طلب مع إعادة للأخطاء المؤقتة. 429 يرجع RateLimited عشان اللي ينادي يقرر."""
     last = None
-    for attempt in range(4):
+    for attempt in range(tries):
         req = urllib.request.Request(url, data=body, headers={"User-Agent": UA, **headers}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -152,7 +152,8 @@ def post(url, headers, body: bytes, timeout=300, service=""):
                 daily = bool(re.search(r"PerDay|per day|\(RPD\)|\(TPD\)|\(ASD\)|daily", text, re.I))
                 raise RateLimited(_parse_wait(text, e.headers), daily, f"{service}: {text}")
             if e.code in (500, 502, 503, 504, 529):
-                time.sleep(4 * (attempt + 1))
+                if attempt + 1 < tries:
+                    time.sleep(2 * (attempt + 1))
                 continue
             if e.code in (400, 404) and re.search(r"model.{0,80}(not found|decommission|does not exist|not supported|no longer available)", text, re.I):
                 raise RateLimited(99999, True, f"{service} model gone: {text}")
@@ -816,8 +817,10 @@ def call_gemini(model, system, user_text):
         "generationConfig": cfg,
     }).encode("utf-8")
     try:
+        # موديل زحمة (503)؟ ما ننتظره كثير: نروح للي بعده على طول
         data = post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, body, service="Gemini")
+                    {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}, body, service="Gemini",
+                    timeout=120, tries=2)
     except RuntimeError as e:
         if "thinking" in str(e).lower() and model not in _no_think:
             _no_think.add(model)
@@ -833,7 +836,8 @@ def call_groq(model, system, user_text):
     body = json.dumps({"model": model, "temperature": 0.3, "max_completion_tokens": 8000,
                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_text}]}).encode("utf-8")
     data = post("https://api.groq.com/openai/v1/chat/completions",
-                {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}, body, service="Groq")
+                {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}, body, service="Groq",
+                timeout=120, tries=2)
     return data["choices"][0]["message"]["content"] or ""
 
 
@@ -886,6 +890,10 @@ def call_llm(system, user_text):
                 last = e
             except Exception as e:  # noqa: BLE001
                 print(f"[{svc}/{model}] فشل:", str(e)[:200])
+                if re.search(r"HTTP 5\d\d|overload|timed out|فشل الاتصال", str(e), re.I):
+                    with _gate_lock:   # زحمة عنده: نريّحه شوي ونجرب غيره
+                        k = f"{svc}/{model}"
+                        _gate[k] = max(_gate.get(k, 0.0), time.time() + 90)
                 last = e
         w = min(max(min(waits) if waits else 10, 3), 120)
         waited += w
