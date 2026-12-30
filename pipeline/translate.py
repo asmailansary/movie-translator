@@ -862,7 +862,7 @@ def run():
 
     url = MEDIA_URL or f"https://www.youtube.com/watch?v={VIDEO_ID}"
     # للكلام يكفي صوت خفيف (أسرع تحميل بكثير)
-    audio_fmt = "249/250/ba[abr<=96]/139/ba/b" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
+    audio_fmt = "ba[abr<=96][format_note*=original]/249/250/ba[abr<=96]/139/ba/b" if not MEDIA_URL else "ba[acodec!=none]/ba/b[height<=360]/wa/w"
     st, audio_ready = {}, threading.Event()
     for d in ("a", "q", "v"):
         (workdir / d).mkdir()
@@ -880,6 +880,8 @@ def run():
         try:
             st["audio"], info = ydl_download(url, workdir / "a", "audio", audio_fmt)
             st["info"] = info
+            fa = next((f for f in (info.get("requested_formats") or [info]) if f.get("acodec") not in (None, "none")), info)
+            print(f"✓ صوت: {fa.get('format_id')} لغة={fa.get('language')} {fa.get('format_note') or ''}")
             pin_language(info.get("language"), "من بيانات الفيديو")
         except Exception as e:  # noqa: BLE001
             st["aerr"] = e
